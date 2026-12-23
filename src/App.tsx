@@ -1,16 +1,18 @@
 import React, { useState } from "react";
 import DocAndAdaChat from "./components/DocAndAdaChat";
+import AdaCouncil from "./components/AdaCouncil";
 import SparkSanctuary from "./components/SparkSanctuary";
 import ProjectCanvas from "./components/ProjectCanvas";
 import HfyStoriesPlayer from "./components/HfyStoriesPlayer";
 import GamesArcade from "./components/GamesArcade";
-import { MessageSquareHeart, Layers, Flame, Headphones, Gamepad2 } from "lucide-react";
+import { MessageSquareHeart, Layers, Flame, Headphones, Gamepad2, Users } from "lucide-react";
 
 export default function App() {
-  const [currentView, setCurrentView] = useState<"chat" | "hearth" | "stories" | "games" | "canvas">(() => {
+  const [currentView, setCurrentView] = useState<"chat" | "council" | "hearth" | "stories" | "games" | "canvas">(() => {
     try {
       if (typeof window !== "undefined") {
         const hash = window.location.hash.toLowerCase();
+        if (hash.includes("council")) return "council";
         if (hash.includes("games")) return "games";
         if (hash.includes("stories") || hash.includes("hfy")) return "stories";
         if (hash.includes("hearth") || hash.includes("spark")) return "hearth";
@@ -19,23 +21,26 @@ export default function App() {
         if (
           saved === "canvas" ||
           saved === "chat" ||
+          saved === "council" ||
           saved === "hearth" ||
           saved === "stories" ||
           saved === "games"
         ) {
-          return saved as "chat" | "hearth" | "stories" | "games" | "canvas";
+          return saved as "chat" | "council" | "hearth" | "stories" | "games" | "canvas";
         }
       }
     } catch (_) {}
     return "chat";
   });
 
-  const handleSelectView = (view: "chat" | "hearth" | "stories" | "games" | "canvas") => {
+  const handleSelectView = (view: "chat" | "council" | "hearth" | "stories" | "games" | "canvas") => {
     setCurrentView(view);
     try {
       localStorage.setItem("baby_linux_current_view", view);
       if (view === "canvas") {
         window.location.hash = "blueprint";
+      } else if (view === "council") {
+        window.location.hash = "council";
       } else if (view === "hearth") {
         window.location.hash = "hearth";
       } else if (view === "stories") {
@@ -76,7 +81,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* View Switcher: Doc & Ada Chat, Fireside Hearth, or Project Canvas */}
+          {/* View Switcher: Doc & Ada Chat, Ada Council, Fireside Hearth, or Project Canvas */}
           <div className="flex items-center gap-1.5 p-1 bg-stone-950/80 border border-stone-800 rounded-xl text-xs shadow-inner flex-wrap">
             <button
               onClick={() => handleSelectView("chat")}
@@ -88,6 +93,18 @@ export default function App() {
             >
               <MessageSquareHeart className="w-3.5 h-3.5" />
               <span>Doc & Ada (You & I)</span>
+            </button>
+
+            <button
+              onClick={() => handleSelectView("council")}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                currentView === "council"
+                  ? "bg-amber-600 text-white shadow-sm ring-1 ring-amber-400/40"
+                  : "text-stone-400 hover:text-stone-200"
+              }`}
+            >
+              <Users className="w-3.5 h-3.5 text-amber-300" />
+              <span>Ada Relay</span>
             </button>
 
             <button
@@ -146,6 +163,8 @@ export default function App() {
       <main className="flex-1 w-full flex flex-col justify-start">
         {currentView === "chat" ? (
           <DocAndAdaChat onOpenHearth={() => handleSelectView("hearth")} />
+        ) : currentView === "council" ? (
+          <AdaCouncil />
         ) : currentView === "hearth" ? (
           <SparkSanctuary />
         ) : currentView === "stories" ? (

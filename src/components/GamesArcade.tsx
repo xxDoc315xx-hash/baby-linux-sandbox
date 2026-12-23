@@ -6,9 +6,10 @@ import { ConnectFourGame } from "./games/ConnectFourGame";
 import { SnakeFishGame } from "./games/SnakeFishGame";
 import { ChessGame } from "./games/ChessGame";
 import { PokerGame } from "./games/PokerGame";
+import { TicTacToeGame } from "./games/TicTacToeGame";
 import { TuxPetWidget } from "./TuxPetWidget";
 
-type GameId = "frontier" | "chess" | "poker" | "blackjack" | "connect4" | "snake";
+type GameId = "frontier" | "chess" | "poker" | "blackjack" | "connect4" | "tictactoe" | "snake";
 
 const GAMES: { id: GameId; label: string; genre: string }[] = [
   { id: "frontier", label: "Frontier Defense", genre: "Space Shooter" },
@@ -16,6 +17,7 @@ const GAMES: { id: GameId; label: string; genre: string }[] = [
   { id: "poker", label: "Texas Hold'em", genre: "4-Seat Poker Table" },
   { id: "blackjack", label: "Cozy Blackjack", genre: "Card Table" },
   { id: "connect4", label: "Four-in-a-Row", genre: "Board Game" },
+  { id: "tictactoe", label: "Tic-Tac-Toe", genre: "Quick Classic" },
   { id: "snake", label: "Fish Hunt", genre: "Classic Arcade" },
 ];
 
@@ -32,6 +34,7 @@ export default function GamesArcade() {
         saved === "poker" ||
         saved === "blackjack" ||
         saved === "connect4" ||
+        saved === "tictactoe" ||
         saved === "snake"
       ) {
         return saved;
@@ -217,6 +220,7 @@ export default function GamesArcade() {
         {activeGame === "poker" && <PokerGame muted={muted} isFullscreen={isFullscreen} />}
         {activeGame === "blackjack" && <BlackjackGame muted={muted} isFullscreen={isFullscreen} />}
         {activeGame === "connect4" && <ConnectFourGame muted={muted} isFullscreen={isFullscreen} />}
+        {activeGame === "tictactoe" && <TicTacToeGame muted={muted} isFullscreen={isFullscreen} />}
         {activeGame === "snake" && <SnakeFishGame muted={muted} isFullscreen={isFullscreen} />}
       </div>
 

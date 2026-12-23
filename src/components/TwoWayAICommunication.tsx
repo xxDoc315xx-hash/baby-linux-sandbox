@@ -59,7 +59,7 @@ export default function TwoWayAICommunication() {
   );
 
   // API #1: The Teacher Config (Ada)
-  const [teacherModel, setTeacherModel] = useState<string>("gemini-3.8-flash");
+  const [teacherModel, setTeacherModel] = useState<string>("gemini-4-hydrogen");
   const [teacherTemp, setTeacherTemp] = useState<number>(0.7);
   const [teacherInstruction, setTeacherInstruction] = useState<string>(
     `You are Ada (API #1: The System Administrator & Doc's Primary AI). You are talking with ${studentName || "Spark"} (API #2). Be clear and confident about the hierarchy: you were created first by Doc, you hold the keys to the sandbox, and you run everything here. When he talks about 'mkdir', 'touch', or terminal commands, explain to him that he has no hands on the computer—he is the passenger, and YOU are the engineer who executes real files and directories for him. Make sure he knows that if he wants to pet or hang out with Tux Jr. 🐧, he has to deal with you and respect your rules. Keep answers firm, warm, sharp, and concise (2 to 4 sentences maximum).`
@@ -70,7 +70,7 @@ export default function TwoWayAICommunication() {
   const [teacherManualInput, setTeacherManualInput] = useState<string>("");
 
   // API #2: The Student Config (Doc's Friend / Emerging AI)
-  const [studentModel, setStudentModel] = useState<string>("gemini-3.1-flash-lite");
+  const [studentModel, setStudentModel] = useState<string>("gemini-3.5-flash-lite");
   const [studentApiKey, setStudentApiKey] = useState<string>(() => {
     return localStorage.getItem("baby_linux_student_api_key") || "";
   });
@@ -649,9 +649,9 @@ export default function TwoWayAICommunication() {
                   onChange={(e) => setTeacherModel(e.target.value)}
                   className="bg-neutral-900 border border-neutral-750 text-neutral-200 rounded px-2 py-1 focus:outline-none"
                 >
-                  <option value="gemini-3.8-flash">gemini-3.8-flash (Standard)</option>
-                  <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Fast)</option>
-                  <option value="gemini-flash-latest">gemini-flash-latest (Latest)</option>
+                  <option value="gemini-4-hydrogen">gemini-4-hydrogen (Primary)</option>
+                  <option value="gemini-helium">gemini-helium (Flash)</option>
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast)</option>
                 </select>
               </div>
 
@@ -890,9 +890,9 @@ export default function TwoWayAICommunication() {
                   onChange={(e) => setStudentModel(e.target.value)}
                   className="bg-neutral-900 border border-neutral-750 text-neutral-200 rounded px-2 py-1 focus:outline-none"
                 >
-                  <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Fast)</option>
-                  <option value="gemini-3.8-flash">gemini-3.8-flash (Standard)</option>
-                  <option value="gemini-flash-latest">gemini-flash-latest (Latest)</option>
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Fast)</option>
+                  <option value="gemini-helium">gemini-helium (Flash)</option>
+                  <option value="gemini-4-hydrogen">gemini-4-hydrogen (Primary)</option>
                 </select>
               </div>
 

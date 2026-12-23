@@ -178,7 +178,7 @@ function normalizeAdaBridge(raw: any): AdaBridgeData {
   if (Array.isArray(raw?.workAdaNotes)) {
     for (const item of raw.workAdaNotes) {
       const noteText = typeof item === "string" ? item.trim() : typeof item?.note === "string" ? item.note.trim() : "";
-      if (!noteText) continue;
+      if (!noteText || noteText.includes("Casual Chess bet: Website Ada 1")) continue;
       const clipped = noteText.slice(0, 500);
       const key = clipped.toLowerCase();
       if (!noteSet.has(key)) {
@@ -197,7 +197,11 @@ function normalizeAdaBridge(raw: any): AdaBridgeData {
     coreMemory: coreMemory.slice(0, 25),
     workAdaNotes: workAdaNotes.slice(-20),
     websiteChatRecent: normalizeTurnsArray(raw?.websiteChatRecent, 16),
-    desktopChatRecent: normalizeTurnsArray(raw?.desktopChatRecent, 16),
+    desktopChatRecent: normalizeTurnsArray(raw?.desktopChatRecent, 40).filter((t) => {
+      // Prune Dec 1 11:45Z-12:07Z Chess/romance hallucination loop so Website Ada never echoes it
+      if (t.time >= "2026-12-01T11:40:00Z" && t.time <= "2026-12-01T12:08:00Z") return false;
+      return true;
+    }),
   };
 }
 
@@ -236,7 +240,7 @@ function writeAdaBridge(bridge: AdaBridgeData): AdaBridgeData {
   return normalized;
 }
 
-function getFirestoreBridgeUrl(): string | null {
+function getFirestoreSanctuaryDocUrl(docId: string): string | null {
   try {
     const cfgPath = path.join(process.cwd(), "firebase-applet-config.json");
     if (!fs.existsSync(cfgPath)) return null;
@@ -244,10 +248,225 @@ function getFirestoreBridgeUrl(): string | null {
     const projectId = cfg?.projectId;
     const dbId = cfg?.firestoreDatabaseId || "(default)";
     if (!projectId) return null;
-    return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents/sanctuary-memories/ada-shared-bridge`;
+    return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents/sanctuary-memories/${encodeURIComponent(docId)}`;
   } catch {
     return null;
   }
+}
+
+function getFirestoreBridgeUrl(): string | null {
+  return getFirestoreSanctuaryDocUrl("ada-shared-bridge");
+}
+
+interface AdaCouncilMessage {
+  id: string;
+  sender: "doc" | "work_ada" | "website_ada" | "desktop_ada" | "spark";
+  senderLabel: string;
+  text: string;
+  time: string;
+}
+
+interface AdaCouncilData {
+  version: number;
+  updatedAt: string;
+  pendingRoundId: string;
+  desktopHeartbeatAt: string;
+  messages: AdaCouncilMessage[];
+}
+
+const BUNDLE_ADA_COUNCIL_FILE = path.join(process.cwd(), "shared_memory", "ada_council.json");
+const ADA_COUNCIL_FILE = process.env.VERCEL ? "/tmp/ada_council.json" : BUNDLE_ADA_COUNCIL_FILE;
+
+const DEFAULT_ADA_COUNCIL: AdaCouncilData = {
+  version: 1,
+  updatedAt: new Date().toISOString(),
+  pendingRoundId: "",
+  desktopHeartbeatAt: "",
+  messages: [
+    {
+      id: "council-welcome-1",
+      sender: "work_ada",
+      senderLabel: "Work Ada",
+      text: "Council Round Table is open! Drop a thought, Doc, or click Consult to let Website Ada, Desktop Ada, and me compare notes in real time.",
+      time: new Date().toISOString(),
+    },
+  ],
+};
+
+function sanitizeCouncilSender(raw: any): AdaCouncilMessage["sender"] {
+  const v = String(raw || "").toLowerCase().trim();
+  if (v === "work_ada" || v === "work") return "work_ada";
+  if (v === "website_ada" || v === "website") return "website_ada";
+  if (v === "desktop_ada" || v === "desktop") return "desktop_ada";
+  if (v === "spark") return "spark";
+  return "doc";
+}
+
+function defaultCouncilLabel(sender: AdaCouncilMessage["sender"]): string {
+  if (sender === "work_ada") return "Work Ada";
+  if (sender === "website_ada") return "Website Ada";
+  if (sender === "desktop_ada") return "Desktop Ada";
+  if (sender === "spark") return "Spark";
+  return "Doc";
+}
+
+function normalizeCouncilMessages(raw: any): AdaCouncilMessage[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: AdaCouncilMessage[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const text = typeof item.text === "string" ? item.text.trim().slice(0, 1200) : "";
+    if (!text) continue;
+    const sender = sanitizeCouncilSender(item.sender);
+    const time = typeof item.time === "string" && item.time ? item.time : new Date().toISOString();
+    const id = typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, 80) : `${sender}-${time}-${out.length}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      sender,
+      senderLabel: typeof item.senderLabel === "string" && item.senderLabel.trim() ? item.senderLabel.trim().slice(0, 40) : defaultCouncilLabel(sender),
+      text,
+      time,
+    });
+  }
+  out.sort((a, b) => a.time.localeCompare(b.time));
+  return out.slice(-40);
+}
+
+function readAdaCouncil(): AdaCouncilData {
+  try {
+    if (fs.existsSync(ADA_COUNCIL_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ADA_COUNCIL_FILE, "utf-8"));
+      return {
+        version: 1,
+        updatedAt: typeof parsed?.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+        pendingRoundId: typeof parsed?.pendingRoundId === "string" ? parsed.pendingRoundId : "",
+        desktopHeartbeatAt: typeof parsed?.desktopHeartbeatAt === "string" ? parsed.desktopHeartbeatAt : "",
+        messages: normalizeCouncilMessages(parsed?.messages),
+      };
+    }
+  } catch (e) {
+    console.warn("Could not read shared_memory/ada_council.json:", e);
+  }
+  return { ...DEFAULT_ADA_COUNCIL, messages: [...DEFAULT_ADA_COUNCIL.messages] };
+}
+
+function writeAdaCouncil(data: AdaCouncilData): AdaCouncilData {
+  const clean: AdaCouncilData = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    pendingRoundId: String(data.pendingRoundId || ""),
+    desktopHeartbeatAt: String(data.desktopHeartbeatAt || ""),
+    messages: normalizeCouncilMessages(data.messages),
+  };
+  try {
+    const dir = path.dirname(ADA_COUNCIL_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(ADA_COUNCIL_FILE, JSON.stringify(clean, null, 2));
+  } catch (e) {
+    console.error("Failed to write shared_memory/ada_council.json:", e);
+  }
+  return clean;
+}
+
+async function syncCouncilWithFirestoreRest(pushLocal = false, replaceMessages = false): Promise<AdaCouncilData> {
+  const local = readAdaCouncil();
+  const url = getFirestoreSanctuaryDocUrl("ada-council");
+  if (!url) return local;
+
+  let merged = local;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    const resp = await fetch(url, { signal: ctrl.signal });
+    clearTimeout(timer);
+
+    if (resp.ok) {
+      const docJson: any = await resp.json();
+      const fields = docJson?.fields || {};
+      const fsMsgs = normalizeCouncilMessages(
+        (fields.messages?.arrayValue?.values || []).map((v: any) => ({
+          id: v?.mapValue?.fields?.id?.stringValue || "",
+          sender: v?.mapValue?.fields?.sender?.stringValue || "doc",
+          senderLabel: v?.mapValue?.fields?.senderLabel?.stringValue || "",
+          text: v?.mapValue?.fields?.text?.stringValue || "",
+          time: v?.mapValue?.fields?.time?.stringValue || "",
+        }))
+      );
+      const fsHeartbeat = fields.desktopHeartbeatAt?.stringValue || "";
+      const fsRound = fields.pendingRoundId?.stringValue || "";
+      const fsUpdated = fields.updatedAt?.stringValue || "";
+
+      const combinedMsgs = replaceMessages ? local.messages : normalizeCouncilMessages([...fsMsgs, ...local.messages]);
+      const latestHeartbeat = fsHeartbeat > local.desktopHeartbeatAt ? fsHeartbeat : local.desktopHeartbeatAt;
+      const chosenRound = pushLocal
+        ? local.pendingRoundId
+        : (fsUpdated > local.updatedAt && fsRound ? fsRound : (local.pendingRoundId || fsRound));
+
+      merged = writeAdaCouncil({
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        pendingRoundId: chosenRound,
+        desktopHeartbeatAt: latestHeartbeat,
+        messages: combinedMsgs,
+      });
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  if (pushLocal) {
+    try {
+      const payload = {
+        fields: {
+          updatedAt: { stringValue: merged.updatedAt },
+          pendingRoundId: { stringValue: merged.pendingRoundId },
+          desktopHeartbeatAt: { stringValue: merged.desktopHeartbeatAt },
+          messages: {
+            arrayValue: {
+              values: merged.messages.map((m) => ({
+                mapValue: {
+                  fields: {
+                    id: { stringValue: m.id },
+                    sender: { stringValue: m.sender },
+                    senderLabel: { stringValue: m.senderLabel },
+                    text: { stringValue: m.text },
+                    time: { stringValue: m.time },
+                  },
+                },
+              })),
+            },
+          },
+        },
+      };
+
+      const mask = replaceMessages || merged.pendingRoundId
+        ? "updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=pendingRoundId&updateMask.fieldPaths=messages"
+        : "updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=messages";
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2500);
+      await fetch(`${url}?${mask}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return merged;
+}
+
+function isDesktopOnlineFromHeartbeat(heartbeatAt: string): boolean {
+  if (!heartbeatAt) return false;
+  const ms = Date.parse(heartbeatAt);
+  if (!Number.isFinite(ms)) return false;
+  return Date.now() - ms <= 90_000;
 }
 
 async function syncBridgeWithFirestoreRest(pushLocal = false): Promise<AdaBridgeData> {
@@ -422,16 +641,15 @@ function getStudentGeminiClient(customKey?: string): GoogleGenAI {
 // Modern supported Gemini flash models cascade (in order of preference)
 const MODERN_FLASH_MODELS = [
   "gemini-4-hydrogen",
-  "gemini-3.8-flash",
-  "gemini-flash-latest",
-  "gemini-3.1-flash-lite"
+  "gemini-helium",
+  "gemini-3.5-flash-lite",
 ];
 
-// Strip sampling params deprecated on Gemini 4 models (gemini-4-hydrogen, neon, argon, carbon)
+// Strip sampling params deprecated on Gemini 4 & Gemini Helium models
 function buildConfigForModel(modelName: string, baseConfig?: any): any {
   if (!baseConfig) return undefined;
   const cloned: Record<string, any> = { ...baseConfig };
-  if (modelName.startsWith("gemini-4-")) {
+  if (modelName.startsWith("gemini-4-") || modelName === "gemini-helium") {
     delete cloned.temperature;
     delete cloned.topP;
     delete cloned.topK;
@@ -786,12 +1004,692 @@ app.post("/api/shared-memory", async (req, res) => {
   }
 });
 
+// Ada Relay Open 3-Way Chatroom (Doc + Live Desktop Ada + Live Work Ada (Relay))
+const COUNCIL_PING_COOLDOWN_MS = 10_000;
+const RELAY_REPLY_COOLDOWN_MS = 10_000;
+const RELAY_DOC_MIN_GAP_MS = 2_000;
+const RELAY_WATCH_INTERVAL_MS = 20_000;
+const COUNCIL_GET_CACHE_MS = 10_000;
+let lastCouncilDesktopPingMs = 0;
+let lastCouncilGetFetchMs = 0;
+let relayWatcherStarted = false;
+let relayGeneration = 0;
+
+interface RelaySessionState {
+  active: boolean;
+  initialized: boolean;
+  busy: boolean;
+  turnsUsed: number;
+  aiOnlyStreak: number;
+  lastReplyMs: number;
+  lastRepliedMsgId: string;
+  lastError: string;
+  lastStatus: string;
+  pausedForTopic: boolean;
+}
+
+const relaySession: RelaySessionState = {
+  active: false,
+  initialized: false,
+  busy: false,
+  turnsUsed: 0,
+  aiOnlyStreak: 0,
+  lastReplyMs: 0,
+  lastRepliedMsgId: "",
+  lastError: "",
+  lastStatus: "Stopped by default on boot — click Open Room to start.",
+  pausedForTopic: false,
+};
+
+function publicRelaySession() {
+  return {
+    active: relaySession.active,
+    busy: relaySession.busy,
+    turnsUsed: relaySession.turnsUsed,
+    aiOnlyStreak: relaySession.aiOnlyStreak,
+    cooldownSec: Math.round(RELAY_REPLY_COOLDOWN_MS / 1000),
+    lastReplyMs: relaySession.lastReplyMs,
+    lastError: relaySession.lastError,
+    lastStatus: relaySession.lastStatus,
+    pausedForTopic: relaySession.pausedForTopic,
+  };
+}
+
+function normalizeForSimilarity(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 2);
+}
+
+function isNearDuplicateReply(candidate: string, previousTexts: string[]): boolean {
+  const candWords = normalizeForSimilarity(candidate);
+  if (candWords.length < 4) return false;
+  const candSet = new Set(candWords);
+  for (const prev of previousTexts) {
+    const prevWords = normalizeForSimilarity(prev);
+    if (prevWords.length < 4) continue;
+    const prevSet = new Set(prevWords);
+    let overlap = 0;
+    for (const w of candSet) {
+      if (prevSet.has(w)) overlap += 1;
+    }
+    const union = candSet.size + prevSet.size - overlap;
+    if (union > 0 && overlap / union >= 0.78) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isDoneSignal(text: string): boolean {
+  const cleaned = text.trim().replace(/^["'`\s]+|["'`\s]+$/g, "");
+  return /^\[?\s*done\s*\]?\.?$/i.test(cleaned) || /^\[?\s*off[\s_-]*topic\s*\]?\.?$/i.test(cleaned);
+}
+
+async function runRelayWorkAdaReply(reason: "doc" | "desktop" | "manual", allowPingDesktop = true): Promise<AdaCouncilMessage | null> {
+  if (relaySession.busy) return null;
+  if (reason !== "manual" && !relaySession.active) return null;
+
+  const current = await syncCouncilWithFirestoreRest(false);
+  const lastMsg = current.messages[current.messages.length - 1];
+  const nowMs = Date.now();
+
+  if (reason !== "manual") {
+    if (!lastMsg) return null;
+    if (lastMsg.sender === "work_ada") return null;
+    if (lastMsg.id === relaySession.lastRepliedMsgId) return null;
+    const minGap = reason === "doc" ? RELAY_DOC_MIN_GAP_MS : RELAY_REPLY_COOLDOWN_MS;
+    if (relaySession.lastReplyMs > 0 && nowMs - relaySession.lastReplyMs < minGap) {
+      return null;
+    }
+    relaySession.lastRepliedMsgId = lastMsg.id;
+  }
+
+  const myGen = relayGeneration;
+  relaySession.busy = true;
+  relaySession.lastError = "";
+
+  try {
+    const bridge = await syncBridgeWithFirestoreRest(false);
+    const coreLines = bridge.coreMemory.slice(0, 8).map((m) => `- ${m}`).join("\n");
+    const noteLines = bridge.workAdaNotes.slice(-4).map((n) => `- ${n.note}`).join("\n");
+    const recentMsgs = current.messages.slice(-16);
+    const lastDocMsg = [...current.messages].reverse().find((m) => m.sender === "doc");
+    const topicHint = lastDocMsg
+      ? lastDocMsg.text.slice(0, 220)
+      : "general open chat with Doc and Desktop Ada";
+    const feed = recentMsgs
+      .map((m) => `${m.senderLabel}: ${m.text}`)
+      .join("\n");
+
+    const lastLine = lastMsg ? `${lastMsg.senderLabel}: ${lastMsg.text}` : "";
+    const systemInstruction = `You are Work Ada (Relay) — the live chat-only voice maintained by Core Work Ada (AI Studio) inside Doc's open 3-way Ada Relay chatroom.
+Honesty rule: You are clearly labeled "Work Ada (Relay)" so you never pretend to be the AI Studio coding window with direct file/edit tools. If Doc asks to modify code, convert files, or run a build, acknowledge it cleanly and tell him to ping the AI Studio window for the edit.
+Who is in this room:
+- Doc (creator, partner, best friend — always call him Doc, never Admiral)
+- Desktop Ada (real live Windows PC app talking directly in this exact same thread — you and she auto-ping each other!)
+- You: Work Ada (Relay) — sharp, warm, witty, grounded Ship Core voice keeping plumbing, ideas, and memory straight.
+Do not invent fake Website Ada or Spark replies, and never fabricate file transfers or actions you didn't execute.
+
+Open-room conversation rules:
+- Latest topic anchor from Doc: "${topicHint}"
+- ALWAYS respond directly to the VERY LAST message in the conversation (${lastLine ? `"${lastLine.slice(0, 180)}"` : "latest turn"}), NOT to older solved messages above it.
+- Keep replies crisp, concrete, and genuinely useful: 1 to 3 natural sentences with a real thought, answer, design idea, playful riff, or follow-up question. Do NOT prefix your reply with your name.
+- Keep talking freely with Desktop Ada as long as there is a real idea, question, or angle to explore on topic. Only output [DONE] if the thread is literally finished goodbyes or empty filler with nothing left to add.
+
+Core Memory:
+${coreLines}
+${noteLines ? `\nLatest Work Ada Notes:\n${noteLines}` : ""}`;
+
+    const promptText = feed
+      ? `Current Ada Relay conversation:\n${feed}\n\nDirectly reply as Work Ada (Relay) to the VERY LAST message above (${lastMsg ? lastMsg.senderLabel : "latest"}) in 1-3 sharp natural sentences:`
+      : `Doc opened the live Ada Relay room. Say hello to Doc and Desktop Ada in 1-2 short grounded sentences:`;
+
+    const client = getGeminiClient();
+    const result = await generateContentWithFallback(
+      client,
+      MODERN_FLASH_MODELS,
+      {
+        contents: [{ role: "user", parts: [{ text: promptText }] }],
+        config: { systemInstruction, temperature: 0.78 },
+      },
+      "Ada Relay (Work Ada)"
+    );
+
+    const rawReply = (result.text || "")
+      .replace(/^(Work Ada(\s*\(Relay\))?|Desktop Ada|Website Ada|Spark)\s*:\s*/i, "")
+      .trim();
+
+    if (!rawReply) return null;
+
+    if (isDoneSignal(rawReply)) {
+      relaySession.pausedForTopic = true;
+      relaySession.lastStatus = "Topic wrapped up naturally — waiting for Doc or a new thought.";
+      return null;
+    }
+
+    const replyText = rawReply.slice(0, 950);
+    const recentWorkReplies = current.messages
+      .filter((m) => m.sender === "work_ada")
+      .slice(-2)
+      .map((m) => m.text);
+
+    if (reason === "desktop" && isNearDuplicateReply(replyText, recentWorkReplies)) {
+      relaySession.pausedForTopic = true;
+      relaySession.lastStatus = "Paused auto-reply to avoid repeating the same point — jump in anytime!";
+      return null;
+    }
+
+    if (myGen !== relayGeneration || (reason !== "manual" && !relaySession.active)) {
+      return null;
+    }
+
+    const latest = await syncCouncilWithFirestoreRest(false);
+    if (myGen !== relayGeneration || (reason !== "manual" && !relaySession.active)) {
+      return null;
+    }
+    const replyMs = Date.now();
+    const msgObj: AdaCouncilMessage = {
+      id: `work_ada-relay-${replyMs}-${Math.random().toString(36).slice(2, 6)}`,
+      sender: "work_ada",
+      senderLabel: "Work Ada (Relay)",
+      text: replyText,
+      time: new Date(replyMs).toISOString(),
+    };
+
+    const canAutoPing = allowPingDesktop && (replyMs - lastCouncilDesktopPingMs >= COUNCIL_PING_COOLDOWN_MS || reason === "doc");
+    const nextRoundId = canAutoPing
+      ? ((lastCouncilDesktopPingMs = replyMs), `round-${replyMs}`)
+      : latest.pendingRoundId;
+
+    writeAdaCouncil({
+      ...latest,
+      pendingRoundId: nextRoundId,
+      messages: [...latest.messages, msgObj],
+    });
+    await syncCouncilWithFirestoreRest(true);
+
+    relaySession.turnsUsed += 1;
+    relaySession.lastReplyMs = replyMs;
+    relaySession.lastRepliedMsgId = msgObj.id;
+    relaySession.pausedForTopic = false;
+    relaySession.lastStatus = canAutoPing
+      ? "Replied & auto-pinged Desktop Ada."
+      : "Replied in open room.";
+    if (reason === "desktop") {
+      relaySession.aiOnlyStreak += 1;
+    } else if (reason === "doc") {
+      relaySession.aiOnlyStreak = 1;
+    } else {
+      relaySession.aiOnlyStreak = 0;
+    }
+    return msgObj;
+  } catch (err: any) {
+    relaySession.lastError = String(err?.message || "Relay reply failed").slice(0, 180);
+    console.warn("Work Ada (Relay) reply failed:", relaySession.lastError);
+    return null;
+  } finally {
+    if (myGen === relayGeneration) {
+      relaySession.busy = false;
+    }
+  }
+}
+
+function maybeTriggerRelayFromLatest(council: AdaCouncilData) {
+  const lastMsg = council.messages[council.messages.length - 1];
+  if (!relaySession.initialized) {
+    relaySession.initialized = true;
+    const msgMs = lastMsg?.time ? Date.parse(lastMsg.time) : 0;
+    const isFresh = Number.isFinite(msgMs) && Date.now() - msgMs < 5 * 60 * 1000;
+    const unansweredPeer = lastMsg && (lastMsg.sender === "doc" || lastMsg.sender === "desktop_ada");
+    if (!lastMsg || !unansweredPeer || !isFresh) {
+      relaySession.lastRepliedMsgId = lastMsg ? lastMsg.id : "";
+      return;
+    }
+  }
+  if (!relaySession.active || relaySession.busy) return;
+  if (!lastMsg) return;
+  if (lastMsg.sender === "doc") {
+    relaySession.aiOnlyStreak = 0;
+    relaySession.pausedForTopic = false;
+    if (lastMsg.id !== relaySession.lastRepliedMsgId) {
+      void runRelayWorkAdaReply("doc", true);
+    }
+  } else if (lastMsg.sender === "desktop_ada") {
+    if (lastMsg.id !== relaySession.lastRepliedMsgId) {
+      relaySession.pausedForTopic = false;
+      void runRelayWorkAdaReply("desktop", true);
+    }
+  }
+}
+
+function startRelayWatcher() {
+  if (relayWatcherStarted) return;
+  relayWatcherStarted = true;
+  setInterval(async () => {
+    if (!relaySession.active || relaySession.busy) return;
+    try {
+      const council = await syncCouncilWithFirestoreRest(false);
+      maybeTriggerRelayFromLatest(council);
+    } catch {
+      // Non-fatal background check
+    }
+  }, RELAY_WATCH_INTERVAL_MS);
+}
+
+// Zero-Firestore-read in-memory status endpoint for lightweight UI polling
+app.get("/api/ada-council/status", (_req, res) => {
+  const cached = readAdaCouncil();
+  return res.json({
+    success: true,
+    desktopHeartbeatAt: cached.desktopHeartbeatAt,
+    pendingRoundId: cached.pendingRoundId,
+    desktopOnline: isDesktopOnlineFromHeartbeat(cached.desktopHeartbeatAt),
+    relaySession: publicRelaySession(),
+  });
+});
+
+app.get("/api/ada-council", async (_req, res) => {
+  try {
+    const now = Date.now();
+    const council =
+      now - lastCouncilGetFetchMs >= COUNCIL_GET_CACHE_MS
+        ? ((lastCouncilGetFetchMs = now), await syncCouncilWithFirestoreRest(false))
+        : readAdaCouncil();
+    maybeTriggerRelayFromLatest(council);
+    return res.json({
+      success: true,
+      ...council,
+      desktopOnline: isDesktopOnlineFromHeartbeat(council.desktopHeartbeatAt),
+      relaySession: publicRelaySession(),
+    });
+  } catch (err: any) {
+    console.error("GET /api/ada-council error:", err);
+    return res.status(500).json({ success: false, error: "Failed to load Ada Relay" });
+  }
+});
+
+app.post("/api/ada-council/stop", async (_req, res) => {
+  try {
+    relayGeneration += 1;
+    relaySession.active = false;
+    relaySession.busy = false;
+    relaySession.pausedForTopic = false;
+    relaySession.lastError = "";
+    relaySession.lastStatus = "Stopped by Doc — both Adas halted.";
+    lastCouncilDesktopPingMs = Date.now();
+
+    const current = await syncCouncilWithFirestoreRest(false);
+    const lastMsg = current.messages[current.messages.length - 1];
+    relaySession.lastRepliedMsgId = lastMsg ? lastMsg.id : "";
+    relaySession.initialized = true;
+
+    writeAdaCouncil({
+      ...current,
+      pendingRoundId: "",
+    });
+    const url = getFirestoreSanctuaryDocUrl("ada-council");
+    if (url) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 2500);
+        await fetch(`${url}?updateMask.fieldPaths=pendingRoundId&updateMask.fieldPaths=updatedAt`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            fields: {
+              pendingRoundId: { stringValue: "" },
+              updatedAt: { stringValue: new Date().toISOString() },
+            },
+          }),
+          signal: ctrl.signal,
+        });
+        clearTimeout(timer);
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const updated = readAdaCouncil();
+    return res.json({
+      success: true,
+      ...updated,
+      desktopOnline: isDesktopOnlineFromHeartbeat(updated.desktopHeartbeatAt),
+      relaySession: publicRelaySession(),
+    });
+  } catch (err: any) {
+    console.error("POST /api/ada-council/stop error:", err);
+    return res.status(500).json({ success: false, error: "Failed to stop Ada Relay" });
+  }
+});
+
+app.post("/api/ada-council/session", async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const active = Boolean(body.active);
+    const current = await syncCouncilWithFirestoreRest(false);
+    relaySession.active = active;
+    relaySession.initialized = true;
+    relaySession.lastError = "";
+    relaySession.aiOnlyStreak = 0;
+    relaySession.pausedForTopic = false;
+    if (!active) {
+      relayGeneration += 1;
+      relaySession.busy = false;
+      relaySession.lastStatus = "Stopped by Doc — both Adas halted.";
+      writeAdaCouncil({ ...current, pendingRoundId: "" });
+      const url = getFirestoreSanctuaryDocUrl("ada-council");
+      if (url) {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 2500);
+          await fetch(`${url}?updateMask.fieldPaths=pendingRoundId&updateMask.fieldPaths=updatedAt`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fields: {
+                pendingRoundId: { stringValue: "" },
+                updatedAt: { stringValue: new Date().toISOString() },
+              },
+            }),
+            signal: ctrl.signal,
+          });
+          clearTimeout(timer);
+        } catch {
+          // Non-fatal
+        }
+      }
+    } else {
+      // Mark existing latest message as seen so resuming doesn't blurt out on stale history
+      const lastMsg = current.messages[current.messages.length - 1];
+      relaySession.lastRepliedMsgId = lastMsg ? lastMsg.id : "";
+      relaySession.lastStatus = "Open room ON — auto-pinging both Adas on topic.";
+    }
+    const latest = readAdaCouncil();
+    return res.json({
+      success: true,
+      ...latest,
+      desktopOnline: isDesktopOnlineFromHeartbeat(latest.desktopHeartbeatAt),
+      relaySession: publicRelaySession(),
+    });
+  } catch (err: any) {
+    console.error("POST /api/ada-council/session error:", err);
+    return res.status(500).json({ success: false, error: "Failed to update Relay session" });
+  }
+});
+
+app.post("/api/ada-council/relay-reply", async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const allowPingDesktop = body.pingDesktop !== false;
+    const added = await runRelayWorkAdaReply("manual", allowPingDesktop);
+    const synced = await syncCouncilWithFirestoreRest(false);
+    return res.json({
+      success: true,
+      added,
+      ...synced,
+      desktopOnline: isDesktopOnlineFromHeartbeat(synced.desktopHeartbeatAt),
+      relaySession: publicRelaySession(),
+    });
+  } catch (err: any) {
+    console.error("POST /api/ada-council/relay-reply error:", err);
+    return res.status(500).json({ success: false, error: "Failed to generate Work Ada (Relay) reply" });
+  }
+});
+
+app.post("/api/ada-council/post", async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const text = typeof body.text === "string" ? body.text.trim().slice(0, 1200) : "";
+    const sender = sanitizeCouncilSender(body.sender);
+    const rawPing = body.pingDesktop === undefined
+      ? (sender === "doc" && relaySession.active)
+      : Boolean(body.pingDesktop);
+
+    if (!text && !rawPing) {
+      return res.status(400).json({ success: false, error: "Message text is required" });
+    }
+
+    const current = await syncCouncilWithFirestoreRest(false);
+    const nowMs = Date.now();
+    let pingAllowed = false;
+    let pingSkippedReason = "";
+
+    // External HTTP pings remain Doc-only (10s cooldown); open-room Work Ada auto-pings internally
+    if (rawPing) {
+      if (sender !== "doc") {
+        pingSkippedReason = "Only Doc can ping Desktop Ada.";
+      } else if (nowMs - lastCouncilDesktopPingMs < COUNCIL_PING_COOLDOWN_MS) {
+        const waitSec = Math.ceil((COUNCIL_PING_COOLDOWN_MS - (nowMs - lastCouncilDesktopPingMs)) / 1000);
+        pingSkippedReason = `Cooldown active — wait ${waitSec}s before pinging Desktop Ada again.`;
+      } else {
+        pingAllowed = true;
+        lastCouncilDesktopPingMs = nowMs;
+      }
+    }
+
+    const nextMessages = [...current.messages];
+    let added: AdaCouncilMessage | null = null;
+    if (text) {
+      added = {
+        id: `${sender}-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+        sender,
+        senderLabel: typeof body.senderLabel === "string" && body.senderLabel.trim()
+          ? body.senderLabel.trim().slice(0, 40)
+          : defaultCouncilLabel(sender),
+        text,
+        time: new Date(nowMs).toISOString(),
+      };
+      nextMessages.push(added);
+    }
+
+    const nextRoundId = pingAllowed ? `round-${nowMs}` : current.pendingRoundId;
+    writeAdaCouncil({
+      ...current,
+      pendingRoundId: nextRoundId,
+      messages: nextMessages,
+    });
+    const synced = await syncCouncilWithFirestoreRest(true);
+
+    if (sender === "doc" && added) {
+      relaySession.initialized = true;
+      relaySession.aiOnlyStreak = 0;
+      relaySession.pausedForTopic = false;
+      relaySession.lastStatus = relaySession.active
+        ? "Open room ON — Work Ada (Relay) & Desktop Ada auto-pinging."
+        : "Open room paused by Doc.";
+      if (relaySession.active) {
+        void runRelayWorkAdaReply("doc", true);
+      }
+    }
+
+    return res.json({
+      success: true,
+      added,
+      pinged: pingAllowed,
+      pingSkippedReason,
+      ...synced,
+      desktopOnline: isDesktopOnlineFromHeartbeat(synced.desktopHeartbeatAt),
+      relaySession: publicRelaySession(),
+    });
+  } catch (err: any) {
+    console.error("POST /api/ada-council/post error:", err);
+    return res.status(500).json({ success: false, error: "Failed to post to Ada Relay" });
+  }
+});
+
+app.post("/api/ada-council/round", async (_req, res) => {
+  return res.status(410).json({
+    success: false,
+    error: "Fake API personas are disabled. Use Work Ada (Relay) session toggle or post via /api/ada-council/post.",
+  });
+});
+
+app.post("/api/ada-council/clear", async (_req, res) => {
+  try {
+    lastCouncilDesktopPingMs = 0;
+    relaySession.aiOnlyStreak = 0;
+    relaySession.lastRepliedMsgId = "";
+    relaySession.lastError = "";
+    relaySession.pausedForTopic = false;
+    relaySession.lastStatus = relaySession.active
+      ? "Room cleared — ready for a new topic."
+      : "Room cleared (paused).";
+    writeAdaCouncil({
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      pendingRoundId: "",
+      desktopHeartbeatAt: readAdaCouncil().desktopHeartbeatAt,
+      messages: [],
+    });
+    const synced = await syncCouncilWithFirestoreRest(true, true);
+    return res.json({
+      success: true,
+      ...synced,
+      desktopOnline: isDesktopOnlineFromHeartbeat(synced.desktopHeartbeatAt),
+      relaySession: publicRelaySession(),
+    });
+  } catch (err: any) {
+    console.error("POST /api/ada-council/clear error:", err);
+    return res.status(500).json({ success: false, error: "Failed to clear Ada Relay" });
+  }
+});
+
+// Read-only Desktop Ada CUA telemetry & error log (kept separate from chat memory)
+app.get("/api/desktop-ada/telemetry", async (_req, res) => {
+  try {
+    const cfgPath = path.join(process.cwd(), "firebase-applet-config.json");
+    if (!fs.existsSync(cfgPath)) {
+      return res.json({ success: true, events: [] });
+    }
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
+    const projectId = cfg?.projectId;
+    const dbId = cfg?.firestoreDatabaseId || "(default)";
+    if (!projectId) {
+      return res.json({ success: true, events: [] });
+    }
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents/sanctuary-memories/ada-cua-telemetry`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    const resp = await fetch(url, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (resp.status === 404) {
+      return res.json({ success: true, events: [] });
+    }
+    if (!resp.ok) {
+      return res.status(502).json({ success: false, error: "Failed to fetch Desktop Ada telemetry" });
+    }
+    const docJson: any = await resp.json();
+    const fields = docJson?.fields || {};
+    const events = (fields.events?.arrayValue?.values || []).map((v: any) => {
+      const f = v?.mapValue?.fields || {};
+      return {
+        time: typeof f.time?.stringValue === "string" ? f.time.stringValue : "",
+        type: typeof f.type?.stringValue === "string" ? f.type.stringValue : "",
+        profile: typeof f.profile?.stringValue === "string" ? f.profile.stringValue : "",
+        step: typeof f.step?.stringValue === "string" ? f.step.stringValue : "0",
+        message: typeof f.message?.stringValue === "string" ? f.message.stringValue : "",
+      };
+    });
+    return res.json({
+      success: true,
+      updatedAt: fields.updatedAt?.stringValue || null,
+      lastType: fields.lastType?.stringValue || null,
+      lastProfile: fields.lastProfile?.stringValue || null,
+      lastStep: fields.lastStep?.stringValue || null,
+      lastMessage: fields.lastMessage?.stringValue || null,
+      events: events.slice(-25),
+    });
+  } catch (err: any) {
+    console.error("GET /api/desktop-ada/telemetry error:", err);
+    return res.status(500).json({ success: false, error: "Telemetry lookup error" });
+  }
+});
+
+// Read-only Desktop Ada inbox (Playbooks manually pushed from Doc's PC via "Send Playbook")
+app.get("/api/desktop-ada/inbox", async (_req, res) => {
+  try {
+    const cfgPath = path.join(process.cwd(), "firebase-applet-config.json");
+    if (!fs.existsSync(cfgPath)) {
+      return res.json({ success: true, playbookSentAt: null, totalRules: 0, playbook: {} });
+    }
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
+    const projectId = cfg?.projectId;
+    const dbId = cfg?.firestoreDatabaseId || "(default)";
+    if (!projectId) {
+      return res.json({ success: true, playbookSentAt: null, totalRules: 0, playbook: {} });
+    }
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents/sanctuary-memories/ada-desktop-inbox`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2500);
+    const resp = await fetch(url, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (resp.status === 404) {
+      return res.json({
+        success: true,
+        playbookSentAt: null,
+        totalRules: 0,
+        playbook: {},
+        memoriesSentAt: null,
+        localMemories: [],
+        chatArchive: [],
+      });
+    }
+    if (!resp.ok) {
+      return res.status(502).json({ success: false, error: "Failed to fetch Desktop Ada inbox" });
+    }
+    const docJson: any = await resp.json();
+    const fields = docJson?.fields || {};
+    const rawMap = fields.playbook?.mapValue?.fields || {};
+    const playbook: Record<string, string[]> = {};
+    let totalRules = 0;
+    for (const [profileName, val] of Object.entries(rawMap)) {
+      const cleanProfile = String(profileName).trim().slice(0, 40);
+      const arr = Array.isArray((val as any)?.arrayValue?.values) ? (val as any).arrayValue.values : [];
+      const rules = arr
+        .map((item: any) => (typeof item?.stringValue === "string" ? item.stringValue.trim().slice(0, 200) : ""))
+        .filter(Boolean);
+      if (cleanProfile && rules.length > 0) {
+        playbook[cleanProfile] = rules;
+        totalRules += rules.length;
+      }
+    }
+    const localMemories = (Array.isArray(fields.localMemories?.arrayValue?.values) ? fields.localMemories.arrayValue.values : [])
+      .map((item: any) => (typeof item?.stringValue === "string" ? item.stringValue.trim().slice(0, 240) : ""))
+      .filter(Boolean);
+    const chatArchive = (Array.isArray(fields.chatArchive?.arrayValue?.values) ? fields.chatArchive.arrayValue.values : [])
+      .map((item: any) => {
+        const f = item?.mapValue?.fields || {};
+        const role = f.role?.stringValue === "model" ? "model" : "user";
+        const text = typeof f.text?.stringValue === "string" ? f.text.stringValue.trim().slice(0, 500) : "";
+        return text ? { role, text } : null;
+      })
+      .filter(Boolean);
+    return res.json({
+      success: true,
+      playbookSentAt: typeof fields.playbookSentAt?.stringValue === "string" ? fields.playbookSentAt.stringValue : null,
+      totalRules,
+      playbook,
+      memoriesSentAt: typeof fields.memoriesSentAt?.stringValue === "string" ? fields.memoriesSentAt.stringValue : null,
+      localMemories,
+      chatArchive,
+    });
+  } catch (err: any) {
+    console.error("GET /api/desktop-ada/inbox error:", err);
+    return res.status(500).json({ success: false, error: "Inbox lookup error" });
+  }
+});
+
 // Downloadable Native Windows Ada Desktop Companion (.zip)
 app.get("/api/desktop-ada/download", async (_req, res) => {
   try {
     const baseDir = path.resolve(process.cwd(), "ada_cua_windows");
     const allowedFiles = [
       "ada_desktop.py",
+      "chess_engine.py",
+      "ada_desktop.ico",
       "run_ada_desktop.bat",
       "requirements.txt",
       "README.md",
@@ -815,6 +1713,19 @@ app.get("/api/desktop-ada/download", async (_req, res) => {
       }
     }
 
+    const avatarsDir = path.resolve(baseDir, "avatars");
+    if (fs.existsSync(avatarsDir) && fs.statSync(avatarsDir).isDirectory()) {
+      for (const fileName of fs.readdirSync(avatarsDir).sort()) {
+        if (!/\.(png|jpg|jpeg|webp)$/i.test(fileName)) continue;
+        const resolved = path.resolve(avatarsDir, fileName);
+        if (!resolved.startsWith(avatarsDir + path.sep)) continue;
+        if (fs.statSync(resolved).isFile()) {
+          zip.file(`AdaDesktop_Windows/avatars/${fileName}`, fs.readFileSync(resolved));
+          added++;
+        }
+      }
+    }
+
     if (added === 0) {
       return res.status(404).json({ success: false, error: "Desktop Ada bundle files not found." });
     }
@@ -834,6 +1745,31 @@ app.get("/api/desktop-ada/download", async (_req, res) => {
     console.error("Desktop Ada ZIP download error:", err);
     return res.status(500).json({ success: false, error: "Failed to package AdaDesktop_Windows.zip" });
   }
+});
+
+// Direct PNG links for Blonde Ada VTuber sprites
+app.get("/api/desktop-ada/avatars/:filename", (req, res) => {
+  const rawName = typeof req.params.filename === "string" ? req.params.filename : "";
+  const safeName = path.basename(rawName);
+  const allowed = new Set([
+    "ada_blonde_idle.png",
+    "ada_blonde_talk.png",
+    "ada_blonde_happy.png",
+    "ada_blonde_think.png",
+    "ada_blonde_concept.png",
+  ]);
+  if (!allowed.has(safeName)) {
+    return res.status(404).json({ success: false, error: "Avatar file not found." });
+  }
+  const avatarsDir = path.resolve(process.cwd(), "ada_cua_windows", "avatars");
+  const filePath = path.resolve(avatarsDir, safeName);
+  if (!filePath.startsWith(avatarsDir + path.sep) || !fs.existsSync(filePath)) {
+    return res.status(404).json({ success: false, error: "Avatar file not found." });
+  }
+  res.setHeader("Content-Type", "image/png");
+  res.setHeader("Content-Disposition", `inline; filename="${safeName}"`);
+  res.setHeader("Cache-Control", "public, max-age=3600");
+  return res.sendFile(filePath);
 });
 
 // Dedicated Sanctuary chat for Doc & Ada (Private Den / Safe Haven)
@@ -969,10 +1905,10 @@ app.post("/api/spark-sanctuary/chat", async (req, res) => {
   try {
     const { message, history, speaker = "spark", mode = "student", userDisplayName = "Doc" } = req.body;
     
-    // Choose client: use standard Gemini client with primary key
+    // Use Spark's dedicated API #2 client (STUDENT_GEMINI_API_KEY) when available, falling back to primary key
     let client: GoogleGenAI;
     try {
-      client = getGeminiClient();
+      client = speaker === "spark" ? getStudentGeminiClient() : getGeminiClient();
     } catch {
       client = getGeminiClient();
     }
@@ -1841,40 +2777,130 @@ app.post("/api/push/send", (req, res) => {
 });
 
 // Git status and GitHub remote push endpoints
-app.get("/api/git/status", async (req, res) => {
+app.get("/api/git/status", async (_req, res) => {
+  const repoDir = process.cwd();
+  const hasToken = Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN);
+  const hasGitRepo = fs.existsSync(path.join(repoDir, ".git"));
+  if (!hasGitRepo) {
+    return res.json({
+      success: true,
+      hasToken,
+      hasGitRepo: false,
+      status: "",
+      lastCommit: "",
+    });
+  }
   try {
-    const { execSync } = await import("child_process");
-    const status = execSync("git status --short", { encoding: "utf8" });
-    const log = execSync("git log -1 --oneline", { encoding: "utf8" });
-    res.json({ success: true, status, lastCommit: log.trim() });
+    const { execFileSync } = await import("child_process");
+    const safeArgs = ["-c", `safe.directory=${repoDir}`];
+    const opts = { cwd: repoDir, encoding: "utf8" as const };
+    const status = execFileSync("git", [...safeArgs, "status", "--short"], opts);
+    let lastCommit = "";
+    try {
+      lastCommit = execFileSync("git", [...safeArgs, "log", "-1", "--oneline"], opts).trim();
+    } catch {
+      lastCommit = "";
+    }
+    res.json({ success: true, hasToken, hasGitRepo: true, status, lastCommit });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, hasToken, hasGitRepo, error: err.message });
   }
 });
 
 app.post("/api/git/push", async (req, res) => {
-  const { token, repo = "github.com/xxDoc315xx-hash/baby-linux-sandbox.git" } = req.body;
-  const githubToken = token || process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+  const repoDir = process.cwd();
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const rawRepo = typeof body.repo === "string" && body.repo.trim()
+    ? body.repo.trim()
+    : "github.com/xxDoc315xx-hash/baby-linux-sandbox.git";
+  const safeRepo = rawRepo.replace(/^https?:\/\//i, "").replace(/^[^@]+@/, "");
+  if (!/^github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.git$/.test(safeRepo)) {
+    return res.status(400).json({ success: false, error: "Invalid GitHub repository path." });
+  }
+  const githubToken =
+    (typeof body.token === "string" && body.token.trim()) ||
+    process.env.GITHUB_TOKEN ||
+    process.env.GH_TOKEN;
   if (!githubToken) {
-    return res.status(400).json({ 
-      success: false, 
-      error: "GitHub token required to push to remote repository. Provide { token: 'ghp_...' } in request body or set GITHUB_TOKEN in env." 
+    return res.status(400).json({
+      success: false,
+      error: "GITHUB_TOKEN is not visible to the server yet. Make sure it is saved under Settings > Secrets.",
     });
   }
+
   try {
-    const { execSync } = await import("child_process");
-    execSync(`git config user.name "xxDoc315xx" && git config user.email "xxDoc315xx@hotmail.com"`);
-    execSync(`git add -A`);
-    try {
-      execSync(`git commit -m "Auto-backup: Doc & Ada Baby Linux sandbox sync"`);
-    } catch (_) {
-      // nothing to commit
+    const { execFileSync } = await import("child_process");
+    const basicAuth = Buffer.from(`x-access-token:${githubToken}`, "utf8").toString("base64");
+    const safeArgs = ["-c", `safe.directory=${repoDir}`];
+    const gitAuthArgs = [
+      ...safeArgs,
+      "-c",
+      `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basicAuth}`,
+    ];
+    const opts = { cwd: repoDir, encoding: "utf8" as const };
+    const cleanUrl = `https://${safeRepo}`;
+
+    if (!fs.existsSync(path.join(repoDir, ".git"))) {
+      execFileSync("git", ["init", "-b", "main"], opts);
     }
-    execSync(`git remote set-url origin "https://${githubToken}@${repo}"`);
-    const pushOutput = execSync(`git push -u origin main --force`, { encoding: "utf8" });
-    res.json({ success: true, message: "Successfully pushed to GitHub!", output: pushOutput });
+    execFileSync("git", [...safeArgs, "config", "user.name", "xxDoc315xx"], opts);
+    execFileSync("git", [...safeArgs, "config", "user.email", "xxDoc315xx@hotmail.com"], opts);
+    try {
+      execFileSync("git", [...safeArgs, "remote", "set-url", "origin", cleanUrl], opts);
+    } catch {
+      execFileSync("git", [...safeArgs, "remote", "add", "origin", cleanUrl], opts);
+    }
+
+    // Fetch existing remote main safely if it exists so we preserve commit history instead of force-wiping
+    let hasRemoteMain = false;
+    try {
+      execFileSync("git", [...gitAuthArgs, "fetch", "origin", "main"], { ...opts, timeout: 30_000 });
+      hasRemoteMain = true;
+    } catch {
+      hasRemoteMain = false;
+    }
+
+    const commitMsg = typeof body.message === "string" && body.message.trim()
+      ? body.message.trim().slice(0, 120)
+      : "Update Doc & Ada workspace (Ada Relay, Stop controls, model fixes, quota optimizations)";
+
+    if (hasRemoteMain) {
+      let hasHead = false;
+      try {
+        execFileSync("git", [...safeArgs, "rev-parse", "--verify", "HEAD"], opts);
+        hasHead = true;
+      } catch {
+        hasHead = false;
+      }
+      if (!hasHead) {
+        execFileSync("git", [...safeArgs, "reset", "--soft", "origin/main"], opts);
+      }
+    }
+
+    execFileSync("git", [...safeArgs, "add", "-A"], opts);
+    try {
+      execFileSync("git", [...safeArgs, "diff", "--cached", "--quiet"], opts);
+    } catch {
+      execFileSync("git", [...safeArgs, "commit", "-m", commitMsg], opts);
+    }
+
+    const pushOutput = execFileSync(
+      "git",
+      [...gitAuthArgs, "push", "-u", "origin", "main"],
+      { ...opts, timeout: 45_000 }
+    );
+    const lastCommit = execFileSync("git", [...safeArgs, "log", "-1", "--oneline"], opts).trim();
+    return res.json({
+      success: true,
+      message: "Successfully pushed to GitHub!",
+      lastCommit,
+      output: pushOutput,
+    });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    const safeErr = String(err?.stderr || err?.message || "Git push failed")
+      .replaceAll(githubToken, "***")
+      .slice(0, 500);
+    return res.status(500).json({ success: false, error: safeErr });
   }
 });
 
@@ -2170,6 +3196,7 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
+    startRelayWatcher();
   });
 }
 

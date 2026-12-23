@@ -33,9 +33,11 @@ except ImportError:
 
 PROFILE_HINTS = {
     "pokemon": (
-        "GAME PROFILE: Pokemon / Turn-Based RPG (emulator, PokéRogue, Pokémon Showdown, or browser RPG). "
+        "GAME PROFILE: Pokemon / PokéRogue / Turn-Based RPG. "
         "Supports mouse clicks (0..1000) and keyboard keys (up/down/left/right or w/a/s/d, z/enter/space=Confirm, x/backspace/escape=Back). "
-        "Read prompts, pick type-effective moves, and change direction if stuck."
+        "PokéRogue rules: fill the 10/10 starter point budget with multiple starters before launching; in battle use Fight and pick your strongest "
+        "type-effective move, throw Poké Balls via Ball when wild HP is yellow/red to grow your team, grab Potions/Balls/Rare Candies after waves, "
+        "and press x/escape to exit accidental party/Summary menus or switch to a healthy Pokémon via 'Send Out' when one faints."
     ),
     "poker": (
         "GAME PROFILE: Texas Hold'em / Poker (e.g. WSOP, PokerNow). Uses 0..1000 normalized screen coords. "
@@ -57,6 +59,13 @@ PROFILE_HINTS = {
         "GAME PROFILE: Final Fantasy VII (PC). Keyboard-driven JRPG. Common default keys: "
         "enter or x = Confirm/OK, backspace or v = Cancel/Menu, up/down/left/right = Move/Cursor, "
         "c = Switch, space = Assist. Navigate menus cleanly, heal low-HP party members, and push forward."
+    ),
+    "chess": (
+        "GAME PROFILE: Chess (Chess.com, Lichess, Windows Chess, or Web Chess). Uses 0..1000 normalized screen coords. "
+        "ORIENTATION & TURN CHECK: Check labels (1-8 / a-h) or starting piece sides to confirm whether White or Black is at the bottom. "
+        "Inspect the turn clock/indicator and last-move highlight—if it is the opponent's turn, use action='wait' (durationMs=1200). "
+        "MOVING PIECES: Prefer TWO separate single 'click' actions (first click center of the piece's source square, then next step click center of destination square) "
+        "rather than dragging. If a pawn promotion popup appears, click Queen. Never click outside the board or press Resign."
     ),
     "generic": (
         "GAME PROFILE: General Windows desktop/game window. Inspect UI elements, buttons, menus, and HUD carefully."
@@ -82,8 +91,9 @@ def get_screen_size():
     return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
 
-def capture_screen_jpeg(max_width: int = 1280) -> tuple[str, int, int]:
-    with mss.mss() as sct:
+def capture_screen_jpeg(max_width: int = 768, quality: int = 58) -> tuple[str, int, int]:
+    factory = getattr(mss, "MSS", None) or mss.mss
+    with factory() as sct:
         monitor = sct.monitors[1]
         raw = sct.grab(monitor)
         img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
@@ -92,7 +102,7 @@ def capture_screen_jpeg(max_width: int = 1280) -> tuple[str, int, int]:
             ratio = max_width / float(orig_w)
             img = img.resize((max_width, int(orig_h * ratio)), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=78)
+        img.save(buf, format="JPEG", quality=quality)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         return b64, orig_w, orig_h
 
@@ -197,7 +207,7 @@ def call_gemini_direct(api_key: str, payload: dict) -> dict:
 
     img_bytes = base64.b64decode(payload["imageBase64"])
     last_err = None
-    for model_name in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-flash-latest"):
+    for model_name in ("gemini-4-hydrogen", "gemini-helium", "gemini-3.5-flash-lite"):
         try:
             response = client.models.generate_content(
                 model=model_name,

@@ -36,19 +36,36 @@ if "%PY_CMD%"=="" (
 echo Using %PY_CMD%:
 %PY_CMD% --version
 echo.
-echo Installing / checking required packages...
-%PY_CMD% -m pip install --upgrade -r requirements.txt
-if errorlevel 1 (
-  echo.
-  echo [!] Package install hit a snag. Check internet connection and try again.
-  pause
-  exit /b 1
-)
 
-%PY_CMD% -m pip install pyttsx3 --quiet >nul 2>nul
+%PY_CMD% -c "import mss, requests, PIL, pydirectinput, keyboard, pyttsx3, google.genai" >nul 2>nul
+if errorlevel 1 (
+  echo Installing required packages...
+  %PY_CMD% -m pip install --upgrade -r requirements.txt
+  if errorlevel 1 (
+    echo.
+    echo [!] Package install hit a snag. Check internet connection and try again.
+    pause
+    exit /b 1
+  )
+  %PY_CMD% -m pip install pyttsx3 --quiet >nul 2>nul
+)
 
 echo.
 echo Starting Ada Desktop Companion...
+set "PYW_CMD="
+if /I "%PY_CMD%"=="python" (
+  where pythonw >nul 2>nul
+  if not errorlevel 1 set "PYW_CMD=pythonw"
+) else (
+  where pyw >nul 2>nul
+  if not errorlevel 1 set "PYW_CMD=pyw -3"
+)
+
+if not "%PYW_CMD%"=="" (
+  start "" %PYW_CMD% "%~dp0ada_desktop.py"
+  exit /b 0
+)
+
 %PY_CMD% ada_desktop.py
 if errorlevel 1 (
   echo.

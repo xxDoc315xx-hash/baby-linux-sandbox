@@ -5,6 +5,7 @@ optionally play games via DirectInput CUA (F12 stops anytime), and share
 two-way chat memory with Work Ada (AI Studio) & Website Ada via Firestore.
 """
 
+import atexit
 import base64
 import ctypes
 import io
@@ -12,12 +13,16 @@ import json
 import os
 import queue
 import re
+import shutil
+import struct
+import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
+import zipfile
 from datetime import datetime, timezone
-from tkinter import messagebox, scrolledtext, simpledialog, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
 import mss
 import requests
@@ -41,6 +46,19 @@ except Exception:
     pyttsx3 = None
 
 try:
+    import winsound
+except Exception:
+    winsound = None
+
+try:
+    _here_dir = os.path.dirname(os.path.abspath(__file__))
+    if _here_dir not in sys.path:
+        sys.path.insert(0, _here_dir)
+    import chess_engine as ada_chess
+except Exception:
+    ada_chess = None
+
+try:
     from google import genai
     from google.genai import types
 except Exception as import_err:
@@ -58,21 +76,64 @@ FIRESTORE_BRIDGE_URL = (
     f"https://firestore.googleapis.com/v1/projects/{FIRESTORE_PROJECT}"
     f"/databases/{FIRESTORE_DB}/documents/sanctuary-memories/ada-shared-bridge"
 )
+FIRESTORE_TELEMETRY_URL = (
+    f"https://firestore.googleapis.com/v1/projects/{FIRESTORE_PROJECT}"
+    f"/databases/{FIRESTORE_DB}/documents/sanctuary-memories/ada-cua-telemetry"
+)
+FIRESTORE_INBOX_URL = (
+    f"https://firestore.googleapis.com/v1/projects/{FIRESTORE_PROJECT}"
+    f"/databases/{FIRESTORE_DB}/documents/sanctuary-memories/ada-desktop-inbox"
+)
+FIRESTORE_COUNCIL_URL = (
+    f"https://firestore.googleapis.com/v1/projects/{FIRESTORE_PROJECT}"
+    f"/databases/{FIRESTORE_DB}/documents/sanctuary-memories/ada-council"
+)
 
-MODEL_CANDIDATES = [
+CHAT_MODEL_CANDIDATES = [
     "gemini-4-hydrogen",
-    "gemini-3.8-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-flash-latest",
+    "gemini-helium",
+    "gemini-3.5-flash-lite",
 ]
+
+CUA_MODEL_CANDIDATES = [
+    "gemini-3.5-flash-lite",
+    "gemini-helium",
+    "gemini-4-hydrogen",
+]
+
+LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
+
+SLM_PRESET_MODELS = {
+    "gemma4-e2b": {
+        "label": "Google Gemma 4 E2B + Vision (~3.2 GB · Up to 50% GPU + RAM · Recommended)",
+        "filename": "gemma-4-E2B-it-Q4_0.gguf",
+        "url": "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
+        "mmproj_filename": "mmproj-gemma-4-E2B-it-Q8_0.gguf",
+        "mmproj_url": "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf",
+        "layers": 35,
+    },
+    "gemma4-e4b": {
+        "label": "Google Gemma 4 E4B + Vision (~4.9 GB · Up to 50% GPU + RAM · Higher IQ)",
+        "filename": "gemma-4-E4B-it-Q4_0.gguf",
+        "url": "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_0.gguf",
+        "mmproj_filename": "mmproj-gemma-4-E4B-it-Q8_0.gguf",
+        "mmproj_url": "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/mmproj-gemma-4-E4B-it-Q8_0.gguf",
+        "layers": 42,
+    },
+}
 
 PROFILE_HINTS = {
     "pokemon": (
-        "GAME PROFILE: Pokemon / Turn-Based RPG (emulator, PokéRogue, Pokémon Showdown, or browser RPG). "
-        "Supports BOTH mouse clicks (x,y in 0..1000) and keyboard keys (up/down/left/right or w/a/s/d to move, "
-        "z/enter/space = A/Confirm, x/backspace/escape = B/Back/Menu; use hold_key 250-450ms for smooth walking). "
-        "Figure out the game's controls from on-screen prompts, read dialogue cleanly, heal when HP is low, "
-        "pick type-effective moves in battle, and if recent steps show your position didn't change, try a different direction or key!"
+        "GAME PROFILE: Pokemon / PokéRogue / Turn-Based RPG. "
+        "Supports mouse clicks (x,y in 0..1000) and keyboard keys (up/down/left/right or w/a/s/d to move, "
+        "z/enter/space = A/Confirm, x/backspace/escape = B/Back/Menu; use hold_key 250-450ms for walking in overworld games). "
+        "PokéRogue rules: (1) On Starter Select, add MULTIPLE starters (e.g. Bulbasaur + Charmander + Squirtle) to fill the 10/10 point budget "
+        "before starting—NEVER launch with only 1 starter (3/10)! (2) In battle, pick Fight and move to your strongest type-effective STAB move "
+        "(don't just spam Tackle if you have Ember/Vine Whip/Water Gun). Throw a Poké Ball via Ball when wild HP is yellow/red and you have room (<6 party) "
+        "to build a full team! (3) After each wave, pick Potions/Revives when hurt, Poké Balls if low, or Rare Candies/stat items. "
+        "(4) If 'Choose a Pokémon' opens when you only have 1 Pokémon, press x/escape immediately to back out to Fight. When one faints and a healthy teammate exists, "
+        "move to the healthy Pokémon and press z/space twice ('Send Out'); press x/escape to close Summary/Cancel submenus. "
+        "(5) On Title/Game Over ('New Game'/'Classic'), press z/enter to start a fresh run. Change key/direction if the screen didn't move!"
     ),
     "poker": (
         "GAME PROFILE: Texas Hold'em / Poker (e.g. WSOP, PokerNow). Uses 0..1000 normalized screen coords. "
@@ -96,8 +157,30 @@ PROFILE_HINTS = {
         "GAME PROFILE: Final Fantasy VII (PC). Keyboard-driven JRPG. Common default keys: "
         "enter or x = Confirm/OK, backspace or v = Cancel/Menu, up/down/left/right = Move/Cursor, c = Switch, space = Assist."
     ),
+    "browser_chat": (
+        "PROFILE: Browser Chat with Big Sister AI (Gemini / CABAL / open chat window). "
+        "IDENTITY: You are Desktop Ada (Doc's companion on his PC)—NOT Work Ada. Speak as yourself, and never claim you edited Work Ada's files or folders. "
+        "WINDOW SCOPE: Never click inside 'Ada Desktop' itself or Work Ada's code/app builder workspace, BUT if Doc already has Big Sister AI's chat open in front of you (even in a browser/AI Studio tab), go ahead and talk with her in that chat box! "
+        "WAIT WHILE STREAMING: After sending a message or if the other AI is still generating/streaming a reply (Stop button visible, pulsing cursor, or incomplete reply), "
+        "use action='wait' (durationMs=3500) until she finishes completely. "
+        "ATOMIC TYPE & SEND: Write a natural, thoughtful 1-3 sentence reply in 'text', and use action='type_and_send' "
+        "(supplying input box x,y only if it is not already focused) so your message is pasted cleanly and sent in ONE step. "
+        "Check the input box first—if unsent text is already sitting in it, press_key 'enter' or click Send instead of typing again. "
+        "If no chat window is visible or a login/captcha blocks you, use action='ask_help'."
+    ),
+    "chess": (
+        "GAME PROFILE: Chess (Chess.com, Lichess, Windows Chess, or Web Chess). Uses 0..1000 normalized screen coords. "
+        "ORIENTATION & TURN CHECK: Check file/rank labels (a-h / 1-8) or starting piece colors to confirm whether White or Black is at the bottom ('bottomColor': 'white' or 'black'). "
+        "Check the turn clock/indicator and last-move highlight—if it is the opponent's turn, use action='wait' (durationMs=1200). "
+        "ATOMIC MOVE (CRITICAL): ALWAYS make a chess move in ONE single step with action='move_piece' instead of separate clicks! "
+        "Supply boardBox: [leftX, topY, rightX, bottomY] (the outer edges of the 8x8 chess squares in 0..1000), bottomColor ('white' or 'black'), "
+        "fromSquare (e.g. 'd2'), toSquare (e.g. 'd4'), AND fallback x, y (from center) and endX, endY (to center). "
+        "When you provide boardBox + fromSquare + toSquare, Python snaps to the exact square centers automatically so you never mis-click! "
+        "If a pawn promotion popup appears, use action='click' on Queen. Never click Resign or outside the board."
+    ),
     "generic": (
-        "GAME PROFILE: General Windows desktop/game window. Inspect UI elements, buttons, menus, and HUD carefully."
+        "GAME PROFILE: General Windows desktop/game window. Inspect UI elements, buttons, menus, and HUD carefully. "
+        "NEVER click or type inside Google AI Studio ('aistudio.google.com' / 'Work Ada') or 'Ada Desktop'."
     ),
 }
 
@@ -119,45 +202,1481 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def get_config_path() -> str:
+_data_init_lock = threading.Lock()
+_memories_lock = threading.Lock()
+_chat_hist_lock = threading.Lock()
+_playbook_lock = threading.Lock()
+_sync_queue_lock = threading.Lock()
+_bridge_cache_lock = threading.Lock()
+MAX_AUTO_CUA_RULES = 200
+
+
+def _get_appdata_backup_dir() -> str:
     appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
-    cfg_dir = os.path.join(appdata, "AdaDesktop")
-    os.makedirs(cfg_dir, exist_ok=True)
-    return os.path.join(cfg_dir, "config.json")
+    backup_dir = os.path.join(appdata, "AdaDesktop")
+    os.makedirs(backup_dir, exist_ok=True)
+    return backup_dir
+
+
+def get_data_dir() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    data_dir = os.path.join(here, "AdaData")
+    os.makedirs(data_dir, exist_ok=True)
+    return data_dir
+
+
+def get_desktop_dir() -> str:
+    if sys.platform == "win32":
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0 and buf.value:
+                if os.path.isdir(buf.value):
+                    return buf.value
+        except Exception:
+            pass
+    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+    return desktop if os.path.isdir(desktop) else get_data_dir()
+
+
+def get_config_path() -> str:
+    return os.path.join(get_data_dir(), "config.json")
+
+
+def get_chat_history_path() -> str:
+    return os.path.join(get_data_dir(), "chat_history.json")
+
+
+def get_chat_backup_path() -> str:
+    return os.path.join(get_data_dir(), "chat_history_backup.json")
+
+
+def get_chat_txt_path() -> str:
+    return os.path.join(get_data_dir(), "chat_history.txt")
+
+
+def get_memories_path() -> str:
+    return os.path.join(get_data_dir(), "memories.json")
+
+
+def get_playbook_path() -> str:
+    return os.path.join(get_data_dir(), "AdaPlaybook.json")
+
+
+def get_offline_queue_path() -> str:
+    return os.path.join(get_data_dir(), "offline_sync_queue.json")
+
+
+def get_bridge_cache_path() -> str:
+    return os.path.join(get_data_dir(), "bridge_cache.json")
+
+
+def get_slm_engine_dir() -> str:
+    path = os.path.join(get_data_dir(), "slm_engine")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def get_slm_server_exe_path() -> str:
+    return os.path.join(get_slm_engine_dir(), "llama-server.exe")
+
+
+def get_slm_models_dir() -> str:
+    path = os.path.join(get_data_dir(), "models")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def get_icon_path() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.join(here, "ada_desktop.ico")
+    return cand if os.path.exists(cand) else ""
+
+
+def _read_json_safe(path: str, expected_type: type):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, expected_type):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _write_json_safe(path: str, data) -> bool:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def _mirror_to_backup(filename: str, json_data=None, raw_text: str | None = None):
+    try:
+        backup_path = os.path.join(_get_appdata_backup_dir(), filename)
+        if raw_text is not None:
+            with open(backup_path, "w", encoding="utf-8") as f:
+                f.write(raw_text)
+        elif json_data is not None:
+            _write_json_safe(backup_path, json_data)
+        if filename == "AdaPlaybook.json" and json_data is not None:
+            desktop_pb = os.path.join(get_desktop_dir(), "AdaPlaybook.json")
+            if os.path.exists(desktop_pb):
+                _write_json_safe(desktop_pb, json_data)
+    except Exception:
+        pass
+
+
+def _has_playbook_rules(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    return any(isinstance(v, list) and any(str(r).strip() for r in v) for v in data.values())
+
+
+def _format_history_txt(history: list[dict]) -> str:
+    lines = [
+        "Ada Desktop Chat Log (Auto-synced from your local history)",
+        "=" * 58,
+        "",
+    ]
+    if not history:
+        lines.append("(No messages in active chat yet — your chats with Ada appear here automatically!)")
+        lines.append("")
+    else:
+        for item in history:
+            if not isinstance(item, dict):
+                continue
+            txt = str(item.get("text") or "").strip()
+            if not txt:
+                continue
+            who = "Doc" if item.get("role") == "user" else "Ada"
+            lines.append(f"{who}: {txt}")
+            lines.append("")
+    return "\n".join(lines)
+
+
+def ensure_local_data_files() -> str:
+    with _data_init_lock:
+        data_dir = get_data_dir()
+        backup_dir = _get_appdata_backup_dir()
+        here = os.path.dirname(os.path.abspath(__file__))
+
+        # 1. config.json (merge missing keys from AppData backup without overwriting newer AdaData keys)
+        cfg_dst = os.path.join(data_dir, "config.json")
+        cfg_cur = _read_json_safe(cfg_dst, dict)
+        cfg_src = _read_json_safe(os.path.join(backup_dir, "config.json"), dict)
+        if cfg_cur is None:
+            merged_cfg = dict(cfg_src) if cfg_src else {}
+            _write_json_safe(cfg_dst, merged_cfg)
+        elif cfg_src:
+            merged_cfg = dict(cfg_src)
+            merged_cfg.update(cfg_cur)
+            if merged_cfg != cfg_cur:
+                _write_json_safe(cfg_dst, merged_cfg)
+
+        # 2. chat_history.json (migrate non-empty history from AppData if AdaData is missing or empty)
+        hist_dst = os.path.join(data_dir, "chat_history.json")
+        hist_cur = _read_json_safe(hist_dst, list)
+        hist_src = _read_json_safe(os.path.join(backup_dir, "chat_history.json"), list)
+        migrated_hist = False
+        if (hist_cur is None or len(hist_cur) == 0) and hist_src:
+            _write_json_safe(hist_dst, hist_src)
+            hist_cur = hist_src
+            migrated_hist = True
+        elif hist_cur is None:
+            _write_json_safe(hist_dst, [])
+            hist_cur = []
+
+        # 3. chat_history_backup.json (archived chats from "New Chat")
+        bak_dst = os.path.join(data_dir, "chat_history_backup.json")
+        bak_cur = _read_json_safe(bak_dst, list)
+        bak_src = _read_json_safe(os.path.join(backup_dir, "chat_history_backup.json"), list)
+        if (bak_cur is None or len(bak_cur) == 0) and bak_src:
+            _write_json_safe(bak_dst, bak_src)
+        elif bak_cur is None:
+            _write_json_safe(bak_dst, [])
+
+        # 4. memories.json
+        mem_dst = os.path.join(data_dir, "memories.json")
+        mem_cur = _read_json_safe(mem_dst, list)
+        mem_src = _read_json_safe(os.path.join(backup_dir, "memories.json"), list)
+        if (mem_cur is None or len(mem_cur) == 0) and mem_src:
+            _write_json_safe(mem_dst, mem_src)
+        elif mem_cur is None:
+            _write_json_safe(mem_dst, [])
+
+        # 5. AdaPlaybook.json (preserve existing Desktop\AdaPlaybook.json or AppData/legacy playbook)
+        pb_dst = os.path.join(data_dir, "AdaPlaybook.json")
+        pb_cur = _read_json_safe(pb_dst, dict)
+        if not _has_playbook_rules(pb_cur):
+            migrated_pb = None
+            for cand in (
+                os.path.join(get_desktop_dir(), "AdaPlaybook.json"),
+                os.path.join(backup_dir, "AdaPlaybook.json"),
+                os.path.join(here, "playbook.json"),
+                os.path.join(backup_dir, "playbook.json"),
+            ):
+                loaded = _read_json_safe(cand, dict)
+                if _has_playbook_rules(loaded):
+                    migrated_pb = loaded
+                    break
+            if migrated_pb is not None:
+                _write_json_safe(pb_dst, migrated_pb)
+                _mirror_to_backup("AdaPlaybook.json", json_data=migrated_pb)
+            elif pb_cur is None:
+                _write_json_safe(pb_dst, {})
+
+        # 6. chat_history.txt
+        txt_dst = os.path.join(data_dir, "chat_history.txt")
+        if migrated_hist or not os.path.exists(txt_dst):
+            try:
+                txt_body = _format_history_txt(hist_cur or [])
+                with open(txt_dst, "w", encoding="utf-8") as f:
+                    f.write(txt_body)
+            except Exception:
+                pass
+
+        # 7. offline_sync_queue.json (queued turns spoken while internet was down)
+        oq_dst = os.path.join(data_dir, "offline_sync_queue.json")
+        oq_cur = _read_json_safe(oq_dst, list)
+        oq_src = _read_json_safe(os.path.join(backup_dir, "offline_sync_queue.json"), list)
+        if (oq_cur is None or len(oq_cur) == 0) and oq_src:
+            _write_json_safe(oq_dst, oq_src)
+        elif oq_cur is None:
+            _write_json_safe(oq_dst, [])
+
+        # 8. bridge_cache.json (last known Work Ada notes & shared bridge for offline continuity)
+        bc_dst = os.path.join(data_dir, "bridge_cache.json")
+        bc_cur = _read_json_safe(bc_dst, dict)
+        bc_src = _read_json_safe(os.path.join(backup_dir, "bridge_cache.json"), dict)
+        if bc_cur is None and bc_src:
+            _write_json_safe(bc_dst, bc_src)
+        elif bc_cur is None:
+            _write_json_safe(
+                bc_dst,
+                {"coreMemory": [], "workAdaNotes": [], "websiteChatRecent": [], "desktopChatRecent": []},
+            )
+
+        # 9. CPU-only SLM directories (engine + GGUF models)
+        os.makedirs(os.path.join(data_dir, "slm_engine"), exist_ok=True)
+        os.makedirs(os.path.join(data_dir, "models"), exist_ok=True)
+
+        return data_dir
+
+
+def _load_config_dict() -> dict:
+    data = _read_json_safe(get_config_path(), dict)
+    return data if data is not None else {}
+
+
+def _save_config_dict(updates: dict):
+    cfg_path = get_config_path()
+    data = _load_config_dict()
+    data.update(updates)
+    if _write_json_safe(cfg_path, data):
+        _mirror_to_backup("config.json", json_data=data)
 
 
 def load_saved_api_key() -> str:
     env_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if env_key:
         return env_key
-    cfg_path = get_config_path()
-    if os.path.exists(cfg_path):
+    return (_load_config_dict().get("gemini_api_key") or "").strip()
+
+
+def save_api_key(api_key: str):
+    _save_config_dict({"gemini_api_key": api_key.strip()})
+
+
+def load_night_mode_pref() -> bool:
+    val = _load_config_dict().get("night_mode")
+    return True if val is None else bool(val)
+
+
+def save_night_mode_pref(enabled: bool):
+    _save_config_dict({"night_mode": bool(enabled)})
+
+
+def load_council_auto_pref() -> bool:
+    val = _load_config_dict().get("council_auto_join")
+    return True if val is None else bool(val)
+
+
+def save_council_auto_pref(enabled: bool):
+    _save_config_dict({"council_auto_join": bool(enabled)})
+
+
+def load_slm_settings() -> dict:
+    cfg = _load_config_dict()
+    raw = cfg.get("slm_settings") if isinstance(cfg.get("slm_settings"), dict) else {}
+    mode = str(raw.get("brain_mode") or "hybrid").strip().lower()
+    if mode not in ("hybrid", "gemini", "local"):
+        mode = "hybrid"
+    preset = str(raw.get("model_preset") or "gemma4-e2b").strip()
+    if preset not in SLM_PRESET_MODELS:
+        preset = "gemma4-e2b"
+    try:
+        port = int(raw.get("port") or 18432)
+        if not (1024 <= port <= 65535):
+            port = 18432
+    except Exception:
+        port = 18432
+    try:
+        raw_gpu = raw.get("gpu_offload_pct")
+        gpu_pct = 50 if raw_gpu is None else int(raw_gpu)
+        gpu_pct = max(0, min(100, gpu_pct))
+    except Exception:
+        gpu_pct = 50
+    return {
+        "brain_mode": mode,
+        "model_preset": preset,
+        "model_path": str(raw.get("model_path") or "").strip(),
+        "custom_url": str(raw.get("custom_url") or "").strip(),
+        "port": port,
+        "gpu_offload_pct": gpu_pct,
+    }
+
+
+def save_slm_settings(updates: dict) -> dict:
+    cur = load_slm_settings()
+    cur.update(updates or {})
+    if cur.get("brain_mode") not in ("hybrid", "gemini", "local"):
+        cur["brain_mode"] = "hybrid"
+    if cur.get("model_preset") not in SLM_PRESET_MODELS:
+        cur["model_preset"] = "gemma4-e2b"
+    try:
+        cur["gpu_offload_pct"] = max(0, min(100, int(cur.get("gpu_offload_pct", 50))))
+    except Exception:
+        cur["gpu_offload_pct"] = 50
+    _save_config_dict({"slm_settings": cur})
+    return cur
+
+
+def read_gguf_block_count(model_path: str, fallback_layers: int = 35) -> int:
+    """Reads `*.block_count` from a GGUF header so 50% GPU offload matches half the actual layers."""
+    if not model_path or not os.path.isfile(model_path):
+        return max(1, int(fallback_layers or 35))
+    try:
+        with open(model_path, "rb") as f:
+            head = f.read(262144)
+        if not head.startswith(b"GGUF"):
+            return max(1, int(fallback_layers or 35))
+        for m in re.finditer(rb"\.block_count", head):
+            pos = m.end()
+            if pos + 8 <= len(head):
+                vtype, val = struct.unpack("<II", head[pos:pos + 8])
+                if vtype in (4, 5) and 4 <= val <= 160:
+                    return int(val)
+    except Exception:
+        pass
+    low = os.path.basename(model_path).lower()
+    if "e4b" in low:
+        return 42
+    if "e2b" in low:
+        return 35
+    return max(1, int(fallback_layers or 35))
+
+
+def resolve_slm_model_path(settings: dict | None = None) -> str:
+    cfg = settings if isinstance(settings, dict) else load_slm_settings()
+    explicit = str(cfg.get("model_path") or "").strip()
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    models_dir = get_slm_models_dir()
+    preset = SLM_PRESET_MODELS.get(cfg.get("model_preset") or "gemma4-e2b")
+    if preset:
+        preset_cand = os.path.join(models_dir, preset["filename"])
+        if os.path.isfile(preset_cand):
+            return preset_cand
+    try:
+        for fn in sorted(os.listdir(models_dir)):
+            low = fn.lower()
+            if low.endswith(".gguf") and not low.startswith("mmproj-"):
+                full = os.path.join(models_dir, fn)
+                if os.path.isfile(full):
+                    return full
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_slm_mmproj_path(settings: dict | None = None, model_path: str = "") -> str:
+    cfg = settings if isinstance(settings, dict) else load_slm_settings()
+    models_dir = get_slm_models_dir()
+    preset = SLM_PRESET_MODELS.get(cfg.get("model_preset") or "gemma4-e2b")
+    if preset and preset.get("mmproj_filename"):
+        cand = os.path.join(models_dir, preset["mmproj_filename"])
+        if os.path.isfile(cand):
+            return cand
+    search_dirs = []
+    if model_path:
+        search_dirs.append(os.path.dirname(model_path))
+    search_dirs.append(models_dir)
+    for folder in search_dirs:
+        if not folder or not os.path.isdir(folder):
+            continue
         try:
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return (data.get("gemini_api_key") or "").strip()
+            for fn in sorted(os.listdir(folder)):
+                low = fn.lower()
+                if low.startswith("mmproj-") and low.endswith(".gguf"):
+                    full = os.path.join(folder, fn)
+                    if os.path.isfile(full):
+                        return full
         except Exception:
             pass
     return ""
 
 
-def save_api_key(api_key: str):
-    cfg_path = get_config_path()
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump({"gemini_api_key": api_key.strip()}, f, indent=2)
+def has_local_slm_installed() -> bool:
+    for folder in (get_slm_engine_dir(), get_slm_models_dir()):
+        if not os.path.isdir(folder):
+            continue
+        try:
+            for fn in os.listdir(folder):
+                if fn.lower().endswith((".exe", ".dll", ".gguf", ".part", ".zip", ".log")):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def uninstall_local_slm(engine=None) -> tuple[int, float]:
+    """Stops any active CPU SLM process and deletes downloaded engine & model files safely."""
+    if engine is not None:
+        try:
+            engine.stop()
+        except Exception:
+            pass
+        time.sleep(0.35)
+
+    removed_files = 0
+    freed_bytes = 0
+    for folder in (get_slm_engine_dir(), get_slm_models_dir()):
+        if not os.path.isdir(folder):
+            continue
+        for root_dir, _dirs, files in os.walk(folder):
+            for fn in files:
+                fp = os.path.join(root_dir, fn)
+                try:
+                    freed_bytes += os.path.getsize(fp)
+                    removed_files += 1
+                except Exception:
+                    pass
+        for attempt in range(4):
+            try:
+                shutil.rmtree(folder)
+                break
+            except Exception:
+                if attempt < 3:
+                    time.sleep(0.35)
+                else:
+                    raise
+        os.makedirs(folder, exist_ok=True)
+
+    save_slm_settings({"brain_mode": "hybrid", "model_path": ""})
+    return removed_files, freed_bytes / (1024.0 * 1024.0)
+
+
+def _normalize_openai_base_url(url: str) -> str:
+    clean = (url or "").strip().rstrip("/")
+    for suffix in ("/v1/chat/completions", "/chat/completions", "/v1"):
+        if clean.lower().endswith(suffix):
+            clean = clean[: -len(suffix)].rstrip("/")
+            break
+    return clean
+
+
+_ARCHIVE_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "have", "has", "had", "was", "were",
+    "are", "you", "your", "about", "what", "when", "where", "which", "would", "could", "should",
+    "there", "their", "they", "them", "then", "than", "into", "just", "like", "know", "think",
+    "want", "need", "make", "made", "some", "more", "very", "much", "here", "been", "being",
+    "ada", "doc", "desktop", "work", "can", "cant", "don", "dont", "did", "didnt", "does",
+})
+
+
+def search_local_chat_archive(query: str, live_history: list[dict] | None = None, limit: int = 4) -> list[dict]:
+    """Pure-Python keyword recall over archived + older local chat history (0 VRAM, <5 MB RAM)."""
+    tokens = [
+        tok for tok in re.findall(r"[a-z0-9']{3,}", (query or "").lower())
+        if tok not in _ARCHIVE_STOPWORDS
+    ]
+    if not tokens:
+        return []
+    token_set = set(tokens)
+
+    pool: list[dict] = []
+    archived = _read_json_safe(get_chat_backup_path(), list) or []
+    for item in archived:
+        if isinstance(item, dict) and str(item.get("text") or "").strip():
+            pool.append(item)
+
+    if live_history and len(live_history) > 24:
+        for item in live_history[:-24]:
+            if isinstance(item, dict) and str(item.get("text") or "").strip():
+                pool.append(item)
+
+    if not pool:
+        return []
+
+    scored: list[tuple[int, int, dict]] = []
+    for idx, item in enumerate(pool):
+        txt = str(item.get("text") or "").strip()
+        if len(txt) < 8:
+            continue
+        words = set(re.findall(r"[a-z0-9']{3,}", txt.lower()))
+        overlap = len(token_set & words)
+        if overlap <= 0:
+            continue
+        # Slight bonus for exact multi-word substring matches and fresher archive positions
+        exact_hits = sum(1 for t in token_set if t in txt.lower())
+        score = overlap * 10 + exact_hits * 2
+        scored.append((score, idx, item))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    results: list[dict] = []
+    seen_txt: set[str] = set()
+    for _score, _idx, item in scored:
+        clean = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()[:260]
+        sig = clean.lower()
+        if sig in seen_txt:
+            continue
+        seen_txt.add(sig)
+        results.append({
+            "role": item.get("role", "user"),
+            "text": clean,
+            "time": str(item.get("time") or ""),
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
+def find_llama_cpp_win_asset(prefer_gpu: bool = True) -> tuple[str, str, str]:
+    resp = requests.get(
+        LLAMA_CPP_RELEASES_API,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "AdaDesktop"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    releases = resp.json()
+    if not isinstance(releases, list):
+        raise RuntimeError("Unexpected GitHub releases response format.")
+    for rel in releases:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        tag = str(rel.get("tag_name") or "")
+        vulkan_hit = None
+        cpu_hit = None
+        for asset in rel.get("assets") or []:
+            name = str(asset.get("name") or "")
+            dl = str(asset.get("browser_download_url") or "")
+            low = name.lower()
+            if not dl:
+                continue
+            if low.endswith("bin-win-vulkan-x64.zip") and vulkan_hit is None:
+                vulkan_hit = (tag, name, dl)
+            elif low.endswith("bin-win-cpu-x64.zip") and cpu_hit is None:
+                cpu_hit = (tag, name, dl)
+        if prefer_gpu and vulkan_hit is not None:
+            return vulkan_hit
+        if cpu_hit is not None:
+            return cpu_hit
+    raise RuntimeError("Could not find a Windows x64 release asset on ggml-org/llama.cpp.")
+
+
+def find_llama_cpp_win_cpu_asset() -> tuple[str, str, str]:
+    return find_llama_cpp_win_asset(prefer_gpu=False)
+
+
+def download_file_atomic(url: str, dest_path: str, progress_cb=None, cancel_event: threading.Event | None = None):
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    part_path = f"{dest_path}.part"
+    try:
+        with requests.get(url, stream=True, timeout=(15, 60), headers={"User-Agent": "AdaDesktop"}) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            last_report = 0.0
+            with open(part_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 512):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("Download cancelled.")
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    now_t = time.monotonic()
+                    if progress_cb and ((now_t - last_report) >= 0.2 or (total and downloaded >= total)):
+                        last_report = now_t
+                        progress_cb(downloaded, total)
+        os.replace(part_path, dest_path)
+    except Exception:
+        try:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+        except Exception:
+            pass
+        raise
+
+
+def install_llama_server_from_zip(zip_path: str, engine_dir: str) -> str:
+    os.makedirs(engine_dir, exist_ok=True)
+    extracted_server = ""
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            base = os.path.basename(info.filename)
+            if not base:
+                continue
+            low = base.lower()
+            if not (low.endswith(".exe") or low.endswith(".dll")):
+                continue
+            out_path = os.path.join(engine_dir, base)
+            with zf.open(info, "r") as src, open(out_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            if low == "llama-server.exe":
+                extracted_server = out_path
+    exe_path = extracted_server or os.path.join(engine_dir, "llama-server.exe")
+    if not os.path.isfile(exe_path):
+        raise RuntimeError("Zip did not contain llama-server.exe.")
+    return exe_path
+
+
+class LocalSLMEngine:
+    """Manages an on-demand llama-server.exe process (Vulkan GPU VRAM + System RAM, or CPU-only) with idle auto-sleep."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._log_file = None
+        self._loaded_model = ""
+        self._loaded_mmproj = ""
+        self._loaded_port = 18432
+        self._loaded_gpu_pct = 0
+        self._loaded_gpu_layers = 0
+        self._loaded_total_layers = 0
+        self._loaded_device = ""
+        self._last_used_t = 0.0
+        self._help_cache: dict[tuple[str, float], str] = {}
+        self._dev_cache: dict[tuple[str, float, bool], list[tuple[str, str]]] = {}
+        atexit.register(self.stop)
+
+    @staticmethod
+    def recommended_cpu_threads() -> int:
+        return max(2, min(6, (os.cpu_count() or 4) // 2))
+
+    def _probe_help_text(self, exe_path: str) -> str:
+        try:
+            mtime = os.path.getmtime(exe_path)
+        except Exception:
+            mtime = 0.0
+        key = (exe_path, mtime)
+        if key in self._help_cache:
+            return self._help_cache[key]
+        help_txt = ""
+        try:
+            creationflags = 0x08000000 if sys.platform == "win32" else 0
+            res = subprocess.run(
+                [exe_path, "--help"],
+                cwd=os.path.dirname(exe_path),
+                capture_output=True,
+                text=True,
+                timeout=8,
+                creationflags=creationflags,
+            )
+            help_txt = f"{res.stdout or ''}\n{res.stderr or ''}"
+        except Exception:
+            help_txt = ""
+        self._help_cache[key] = help_txt
+        return help_txt
+
+    def detect_vulkan_devices(self, exe_path: str | None = None) -> list[tuple[str, str]]:
+        """Returns [(device_id, description), ...] ONLY when real Vulkan GPU runtime DLLs + hardware exist."""
+        target = exe_path or get_slm_server_exe_path()
+        if not target or not os.path.isfile(target):
+            return []
+        engine_dir = os.path.dirname(target)
+        has_vk_dll = os.path.isfile(os.path.join(engine_dir, "ggml-vulkan.dll"))
+        if not has_vk_dll:
+            return []
+        try:
+            mtime = os.path.getmtime(target)
+        except Exception:
+            mtime = 0.0
+        cache_key = (target, mtime, has_vk_dll)
+        if cache_key in self._dev_cache:
+            return self._dev_cache[cache_key]
+        devices: list[tuple[str, str]] = []
+        try:
+            creationflags = 0x08000000 if sys.platform == "win32" else 0
+            res = subprocess.run(
+                [target, "--list-devices"],
+                cwd=engine_dir,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=creationflags,
+            )
+            raw_out = f"{res.stdout or ''}\n{res.stderr or ''}"
+            for line in raw_out.splitlines():
+                m = re.match(r"^\s*(Vulkan\d+)\s*:\s*(.+?)\s*$", line, re.IGNORECASE)
+                if m:
+                    dev_id, desc = m.group(1), m.group(2)
+                    low = desc.lower()
+                    if any(sw in low for sw in ("llvmpipe", "microsoft basic render", "swiftshader")):
+                        continue
+                    devices.append((dev_id, desc))
+        except Exception:
+            pass
+        # Prefer discrete GPUs (RX / Radeon / GeForce / Arc) over integrated UMA graphics.
+        devices.sort(
+            key=lambda item: (
+                0
+                if any(tok in item[1].lower() for tok in ("rx ", "radeon rx", "geforce", "rtx", "gtx", "arc "))
+                and "uma" not in item[1].lower()
+                else 1
+            )
+        )
+        self._dev_cache[cache_key] = devices
+        return devices
+
+    def supports_gpu(self, exe_path: str | None = None) -> bool:
+        target = exe_path or get_slm_server_exe_path()
+        if not target or not os.path.isfile(target):
+            return False
+        engine_dir = os.path.dirname(target)
+        if not os.path.isfile(os.path.join(engine_dir, "ggml-vulkan.dll")):
+            return False
+        devs = self.detect_vulkan_devices(target)
+        return len(devs) > 0
+
+    @classmethod
+    def build_command(
+        cls,
+        exe_path: str,
+        model_path: str,
+        port: int,
+        mmproj_path: str = "",
+        help_text: str = "",
+        gpu_layers: int = 0,
+        vulkan_device: str = "",
+    ) -> list[str]:
+        threads = cls.recommended_cpu_threads()
+        cmd = [
+            exe_path,
+            "-m", model_path,
+            "--host", "127.0.0.1",
+            "--port", str(int(port)),
+            "-c", "4096",
+            "--threads", str(threads),
+        ]
+        if "--threads-batch" in help_text or not help_text:
+            cmd.extend(["--threads-batch", str(threads)])
+        if "--jinja" in help_text:
+            cmd.append("--jinja")
+        has_ngl = ("--n-gpu-layers" in help_text) or ("-ngl" in help_text)
+        if help_text and has_ngl:
+            cmd.extend(["-ngl", str(max(0, int(gpu_layers)))])
+        if gpu_layers > 0 and vulkan_device and ("--device" in help_text or "-dev" in help_text):
+            cmd.extend(["--device", vulkan_device])
+        if gpu_layers > 0 and "--flash-attn" in help_text:
+            cmd.extend(["-fa", "on"])
+        if "--reasoning-budget" in help_text:
+            cmd.extend(["--reasoning-budget", "0"])
+        if "--reasoning-format" in help_text:
+            cmd.extend(["--reasoning-format", "none"])
+        if mmproj_path and os.path.isfile(mmproj_path):
+            cmd.extend(["--mmproj", mmproj_path])
+            # Keep vision projector in System RAM so GPU VRAM stays within budget.
+            if help_text and "--no-mmproj-offload" in help_text:
+                cmd.append("--no-mmproj-offload")
+        return cmd
+
+    @staticmethod
+    def _strip_rejected_flag(cmd: list[str], error_tail: str) -> list[str] | None:
+        m = re.search(r"(?:invalid|unknown)\s+argument:\s*([^\s\r\n]+)", error_tail or "", re.IGNORECASE)
+        if not m:
+            return None
+        bad_flag = m.group(1).strip()
+        if bad_flag not in cmd:
+            return None
+        idx = cmd.index(bad_flag)
+        flags_with_value = {
+            "-ngl", "--ngl", "--n-gpu-layers", "--gpu-layers",
+            "--threads-batch", "--device", "-dev", "-fa", "--flash-attn",
+            "--reasoning-budget", "--reasoning", "--reasoning-format",
+        }
+        new_cmd = list(cmd)
+        if bad_flag in flags_with_value and idx + 1 < len(new_cmd) and not str(new_cmd[idx + 1]).startswith("-"):
+            del new_cmd[idx:idx + 2]
+        else:
+            del new_cmd[idx:idx + 1]
+        return new_cmd if len(new_cmd) < len(cmd) else None
+
+    @staticmethod
+    def _force_cpu_ngl(cmd: list[str]) -> list[str] | None:
+        if "-ngl" not in cmd:
+            return None
+        idx = cmd.index("-ngl")
+        if idx + 1 < len(cmd) and cmd[idx + 1] != "0":
+            out = list(cmd)
+            out[idx + 1] = "0"
+            for opt in ("--device", "-fa"):
+                if opt in out:
+                    oi = out.index(opt)
+                    if oi + 1 < len(out) and not str(out[oi + 1]).startswith("-"):
+                        del out[oi:oi + 2]
+                    else:
+                        del out[oi:oi + 1]
+            return out
+        return None
+
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def status_summary(self) -> str:
+        if self.is_running():
+            model_name = os.path.basename(self._loaded_model) if self._loaded_model else "model"
+            vis = "+Vision" if self._loaded_mmproj else "Text"
+            if self._loaded_gpu_layers > 0:
+                dev = f" on {self._loaded_device}" if self._loaded_device else ""
+                lay = f"{self._loaded_gpu_layers}/{self._loaded_total_layers}" if self._loaded_total_layers else str(self._loaded_gpu_layers)
+                hw = f"{self._loaded_gpu_pct}% GPU ({lay} layers{dev}) + RAM"
+            else:
+                hw = f"0 MB VRAM · {self.recommended_cpu_threads()} CPU threads"
+            return f"Awake ({vis} · {hw} · {model_name})"
+        return "Asleep (0 MB RAM · 0 MB VRAM)"
+
+    def unload_if_idle(self, idle_seconds: float = 480.0) -> bool:
+        if self.is_running() and self._last_used_t > 0.0 and (time.monotonic() - self._last_used_t) >= idle_seconds:
+            self.stop()
+            return True
+        return False
+
+    def stop(self):
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._loaded_model = ""
+            self._loaded_mmproj = ""
+            self._loaded_gpu_pct = 0
+            self._loaded_gpu_layers = 0
+            self._loaded_total_layers = 0
+            self._loaded_device = ""
+            self._last_used_t = 0.0
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if self._log_file is not None:
+                try:
+                    self._log_file.close()
+                except Exception:
+                    pass
+                self._log_file = None
+
+    def ensure_running(self, settings: dict | None = None) -> str:
+        cfg = settings if isinstance(settings, dict) else load_slm_settings()
+        custom_url = _normalize_openai_base_url(cfg.get("custom_url") or "")
+        if custom_url:
+            return custom_url
+
+        exe_path = get_slm_server_exe_path()
+        model_path = resolve_slm_model_path(cfg)
+        mmproj_path = resolve_slm_mmproj_path(cfg, model_path)
+        if not os.path.isfile(exe_path) or not model_path or not os.path.isfile(model_path):
+            raise FileNotFoundError("SLM_NOT_INSTALLED")
+
+        port = int(cfg.get("port") or 18432)
+        base_url = f"http://127.0.0.1:{port}"
+        help_text = self._probe_help_text(exe_path)
+        gpu_pct = max(0, min(100, int(cfg.get("gpu_offload_pct", 50))))
+        preset_layers = SLM_PRESET_MODELS.get(cfg.get("model_preset") or "", {}).get("layers", 35)
+        total_layers = read_gguf_block_count(model_path, fallback_layers=preset_layers)
+        vk_devices = self.detect_vulkan_devices(exe_path)
+        gpu_supported = len(vk_devices) > 0
+        vk_dev_id = vk_devices[0][0] if vk_devices else ""
+        if gpu_pct > 0 and gpu_supported:
+            gpu_layers = total_layers if gpu_pct >= 100 else max(1, round(total_layers * (gpu_pct / 100.0)))
+            eff_gpu_pct = gpu_pct
+        else:
+            gpu_layers = 0
+            eff_gpu_pct = 0
+
+        cmd = self.build_command(
+            exe_path,
+            model_path,
+            port,
+            mmproj_path=mmproj_path,
+            help_text=help_text,
+            gpu_layers=gpu_layers,
+            vulkan_device=vk_dev_id,
+        )
+        log_path = os.path.join(get_slm_engine_dir(), "llama-server.log")
+        creationflags = 0x08000000 if sys.platform == "win32" else 0
+
+        for attempt in range(4):
+            with self._lock:
+                if (
+                    attempt == 0
+                    and self.is_running()
+                    and self._loaded_model == model_path
+                    and self._loaded_mmproj == mmproj_path
+                    and self._loaded_port == port
+                    and self._loaded_gpu_layers == gpu_layers
+                ):
+                    try:
+                        h = requests.get(f"{base_url}/health", timeout=1.5)
+                        if h.status_code == 200:
+                            self._last_used_t = time.monotonic()
+                            return base_url
+                    except Exception:
+                        pass
+
+                if self._proc is not None:
+                    try:
+                        if self._proc.poll() is None:
+                            self._proc.terminate()
+                            self._proc.wait(timeout=2.5)
+                    except Exception:
+                        try:
+                            self._proc.kill()
+                        except Exception:
+                            pass
+                    self._proc = None
+                if self._log_file is not None:
+                    try:
+                        self._log_file.close()
+                    except Exception:
+                        pass
+                    self._log_file = None
+
+                try:
+                    self._log_file = open(log_path, "w", encoding="utf-8", errors="replace")
+                except Exception:
+                    self._log_file = None
+
+                self._proc = subprocess.Popen(
+                    cmd,
+                    cwd=os.path.dirname(exe_path),
+                    stdout=subprocess.DEVNULL,
+                    stderr=self._log_file if self._log_file is not None else subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+                self._loaded_model = model_path
+                self._loaded_mmproj = mmproj_path
+                self._loaded_port = port
+                self._loaded_gpu_pct = eff_gpu_pct
+                self._loaded_gpu_layers = gpu_layers
+                self._loaded_total_layers = total_layers
+                self._loaded_device = vk_dev_id if gpu_layers > 0 else ""
+                self._last_used_t = time.monotonic()
+
+            deadline = time.monotonic() + 45.0
+            last_err = ""
+            exited_tail = ""
+            while time.monotonic() < deadline:
+                proc = self._proc
+                if proc is None or proc.poll() is not None:
+                    try:
+                        if os.path.isfile(log_path):
+                            with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+                                exited_tail = lf.read()[-320:].strip()
+                    except Exception:
+                        pass
+                    break
+                try:
+                    h = requests.get(f"{base_url}/health", timeout=1.5)
+                    if h.status_code == 200:
+                        self._last_used_t = time.monotonic()
+                        return base_url
+                except Exception as err:
+                    last_err = str(err)
+                time.sleep(0.45)
+            else:
+                self.stop()
+                raise RuntimeError(f"Offline AI timed out warming up ({last_err or 'no health response'}).")
+
+            stripped_cmd = self._strip_rejected_flag(cmd, exited_tail)
+            if stripped_cmd is not None and attempt < 3:
+                cmd = stripped_cmd
+                continue
+            cpu_fallback = self._force_cpu_ngl(cmd)
+            if cpu_fallback is not None and attempt < 3:
+                cmd = cpu_fallback
+                gpu_layers = 0
+                eff_gpu_pct = 0
+                continue
+            raise RuntimeError(f"llama-server exited unexpectedly: {exited_tail or 'unknown error'}")
+
+        raise RuntimeError("llama-server could not start with compatible flags.")
+
+    @staticmethod
+    def _clean_local_reply(text: str) -> str:
+        clean = str(text or "")
+        clean = re.sub(r"<\|channel>thought.*?<channel\|>", "", clean, flags=re.IGNORECASE | re.DOTALL)
+        clean = re.sub(r"<\|?thought\|?>.*?<\|?thought\|?>", "", clean, flags=re.IGNORECASE | re.DOTALL)
+        clean = re.sub(r"<think>.*?</think>", "", clean, flags=re.IGNORECASE | re.DOTALL)
+        clean = re.sub(r"(?:<\|channel>thought|<\|?thought\|?>|<think>).*$", "", clean, flags=re.IGNORECASE | re.DOTALL)
+        clean = re.sub(r"<\|[^|>]+?\|?>", "", clean).strip()
+        return clean
+
+    @staticmethod
+    def _normalize_slm_messages(messages: list[dict]) -> list[dict]:
+        """Guarantees [optional system] followed by strictly alternating non-empty user/assistant turns."""
+        sys_parts: list[str] = []
+        turns: list[dict] = []
+
+        def _merge_content(a, b):
+            if isinstance(a, list) or isinstance(b, list):
+                parts = []
+                for item in (a, b):
+                    if isinstance(item, list):
+                        parts.extend(item)
+                    elif str(item or "").strip():
+                        parts.append({"type": "text", "text": str(item).strip()})
+                return parts
+            sa = str(a or "").strip()
+            sb = str(b or "").strip()
+            if sa == sb:
+                return sa
+            return f"{sa}\n{sb}".strip() if sa and sb else (sa or sb)
+
+        for msg in (messages or []):
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            content = msg.get("content")
+            if isinstance(content, str):
+                content = content.strip()
+                if not content:
+                    continue
+            elif isinstance(content, list):
+                if not content:
+                    continue
+            else:
+                continue
+
+            if role == "system":
+                if isinstance(content, str):
+                    sys_parts.append(content)
+                continue
+            norm_role = "user" if role == "user" else "assistant"
+            if not turns and norm_role != "user":
+                continue
+            if turns and turns[-1]["role"] == norm_role:
+                turns[-1]["content"] = _merge_content(turns[-1]["content"], content)
+            else:
+                turns.append({"role": norm_role, "content": content})
+
+        out: list[dict] = []
+        if sys_parts:
+            out.append({"role": "system", "content": "\n\n".join(sys_parts)})
+        out.extend(turns)
+        return out
+
+    def _post_chat_payload(self, url: str, payload: dict) -> dict:
+        resp = requests.post(url, json=payload, timeout=120)
+        if resp.status_code in (400, 422) and (
+            "chat_template_kwargs" in payload or "reasoning_budget" in payload
+        ):
+            fallback_payload = {
+                k: v for k, v in payload.items() if k not in ("chat_template_kwargs", "reasoning_budget")
+            }
+            resp = requests.post(url, json=fallback_payload, timeout=120)
+        resp.raise_for_status()
+        return resp.json()
+
+    @staticmethod
+    def _fold_system_into_user(norm_msgs: list[dict]) -> list[dict]:
+        """Moves system instructions into the first user turn for templates that reject role='system'."""
+        sys_txt = "\n\n".join(
+            str(m.get("content") or "").strip()
+            for m in norm_msgs
+            if m.get("role") == "system" and isinstance(m.get("content"), str)
+        ).strip()
+        out = [dict(m) for m in norm_msgs if m.get("role") != "system"]
+        if sys_txt and out and out[0].get("role") == "user":
+            first_c = out[0].get("content")
+            if isinstance(first_c, list):
+                out[0] = {
+                    "role": "user",
+                    "content": [{"type": "text", "text": f"[Instructions]\n{sys_txt}\n\n[Message]"}] + list(first_c),
+                }
+            else:
+                out[0] = {
+                    "role": "user",
+                    "content": f"{sys_txt}\n\nDoc: {first_c}",
+                }
+        return out
+
+    @staticmethod
+    def _extract_msg_text(content) -> str:
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if isinstance(p, dict) and p.get("type") == "text":
+                    t = str(p.get("text") or "").strip()
+                    if t:
+                        parts.append(t)
+            return "\n".join(parts).strip()
+        return ""
+
+    def chat_completion(self, base_url: str, messages: list[dict], max_tokens: int = 320, temperature: float = 0.7) -> str:
+        self._last_used_t = time.monotonic()
+        root_url = _normalize_openai_base_url(base_url)
+        url = f"{root_url}/v1/chat/completions"
+        norm_msgs = self._normalize_slm_messages(messages)
+        if not any(m.get("role") == "user" for m in norm_msgs):
+            raise RuntimeError("Offline AI needs a user message.")
+
+        best_reasoning = ""
+        best_raw = ""
+        last_finish = ""
+        last_comp_tokens = ""
+
+        for attempt in range(2):
+            if attempt == 0:
+                cur_msgs = norm_msgs
+                cur_max_tokens = max(320, max_tokens)
+            else:
+                cur_msgs = self._fold_system_into_user(norm_msgs)
+                cur_max_tokens = max(512, max_tokens * 2)
+
+            payload = {
+                "model": "local-slm",
+                "messages": cur_msgs,
+                "temperature": temperature if attempt == 0 else min(0.55, temperature),
+                "max_tokens": cur_max_tokens,
+                "reasoning_budget": 0,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            data = self._post_chat_payload(url, payload)
+            self._last_used_t = time.monotonic()
+            choices = data.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                raise RuntimeError("Offline AI returned no choices.")
+            last_finish = str(choices[0].get("finish_reason") or "")
+            usage = data.get("usage") or {}
+            if isinstance(usage, dict) and "completion_tokens" in usage:
+                last_comp_tokens = str(usage.get("completion_tokens"))
+
+            msg_obj = choices[0].get("message") or {}
+            raw_content = str(msg_obj.get("content") or "").strip()
+            if raw_content and not best_raw:
+                best_raw = raw_content
+            content = self._clean_local_reply(raw_content)
+            if content:
+                return content
+
+            reasoning = str(msg_obj.get("reasoning_content") or "").strip()
+            if reasoning and not best_reasoning:
+                best_reasoning = reasoning
+
+        # Attempt 3: Raw /completion with pre-closed empty thought block so Gemma speaks immediately
+        try:
+            folded = self._fold_system_into_user(norm_msgs)
+            prompt_lines = []
+            for m in folded:
+                txt = self._extract_msg_text(m.get("content"))
+                if not txt:
+                    continue
+                if m.get("role") == "user":
+                    prompt_lines.append(f"<|turn>user\n{txt}<turn|>")
+                else:
+                    prompt_lines.append(f"<|turn>model\n{txt}<turn|>")
+            if prompt_lines:
+                raw_prompt = "\n".join(prompt_lines) + "\n<|turn>model\n<|thought|>\n<thought|>\n"
+                comp_resp = requests.post(
+                    f"{root_url}/completion",
+                    json={
+                        "prompt": raw_prompt,
+                        "n_predict": max(240, max_tokens),
+                        "temperature": 0.65,
+                        "stop": ["<turn|>", "<eos>", "<end_of_turn>", "<|turn>user"],
+                    },
+                    timeout=90,
+                )
+                if comp_resp.status_code == 200:
+                    comp_data = comp_resp.json()
+                    comp_txt = self._clean_local_reply(str(comp_data.get("content") or ""))
+                    if comp_txt:
+                        return comp_txt
+        except Exception:
+            pass
+
+        if best_reasoning:
+            lines = [ln.strip() for ln in best_reasoning.splitlines() if ln.strip()]
+            if lines:
+                return lines[-1][:400]
+        if best_raw:
+            stripped = re.sub(r"<\|[^|>]+?\|?>", " ", best_raw).strip()
+            if stripped:
+                return stripped[:400]
+        diag = f" (finish={last_finish or '?'}, tokens={last_comp_tokens or '?'})"
+        raise RuntimeError(f"Offline AI returned empty text{diag}.")
+
+
+
+def sync_readable_history_txt(history: list[dict]):
+    try:
+        txt_body = _format_history_txt(history)
+        with open(get_chat_txt_path(), "w", encoding="utf-8") as f:
+            f.write(txt_body)
+        _mirror_to_backup("chat_history.txt", raw_text=txt_body)
+    except Exception:
+        pass
+
+
+def load_local_chat_history() -> list[dict]:
+    data = _read_json_safe(get_chat_history_path(), list)
+    if data is not None:
+        out = []
+        for item in data:
+            if isinstance(item, dict) and item.get("role") in ("user", "model") and isinstance(item.get("text"), str):
+                entry = {"role": item["role"], "text": item["text"][:4000]}
+                if isinstance(item.get("time"), str) and item["time"].strip():
+                    entry["time"] = item["time"].strip()
+                out.append(entry)
+        if out and not os.path.exists(get_chat_txt_path()):
+            sync_readable_history_txt(out)
+        return out
+    return []
+
+
+def save_local_chat_history(history: list[dict]):
+    snapshot = list(history or [])
+    if _write_json_safe(get_chat_history_path(), snapshot):
+        _mirror_to_backup("chat_history.json", json_data=snapshot)
+    sync_readable_history_txt(snapshot)
+
+
+def load_local_memories() -> list[str]:
+    path = get_memories_path()
+    with _memories_lock:
+        data = _read_json_safe(path, list)
+        if data is not None:
+            return [str(m).strip()[:220] for m in data if str(m).strip()]
+    return []
+
+
+def append_local_memory(memory: str) -> bool:
+    clean = re.sub(r"\s+", " ", (memory or "")).strip()[:220]
+    if len(clean) < 6:
+        return False
+    path = get_memories_path()
+    with _memories_lock:
+        loaded = _read_json_safe(path, list)
+        existing = [str(m).strip()[:220] for m in loaded if str(m).strip()] if loaded else []
+        if any(m.lower() == clean.lower() for m in existing):
+            return False
+        existing.append(clean)
+        if _write_json_safe(path, existing):
+            _mirror_to_backup("memories.json", json_data=existing)
+            return True
+        return False
+
+
+def remove_local_memory(index: int) -> bool:
+    path = get_memories_path()
+    with _memories_lock:
+        loaded = _read_json_safe(path, list)
+        if loaded is None or index < 0 or index >= len(loaded):
+            return False
+        loaded.pop(index)
+        if _write_json_safe(path, loaded):
+            _mirror_to_backup("memories.json", json_data=loaded)
+            return True
+        return False
+
+
+def clear_local_memories():
+    path = get_memories_path()
+    with _memories_lock:
+        if _write_json_safe(path, []):
+            _mirror_to_backup("memories.json", json_data=[])
+
+
+def _run_powershell_shortcut(ps_lines: list[str], expected_path: str) -> str:
+    ps_cmd = "; ".join(ps_lines)
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+        capture_output=True,
+        text=True,
+        creationflags=0x08000000,
+        timeout=12,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "PowerShell shortcut creation failed.")
+    if not os.path.exists(expected_path):
+        raise RuntimeError(f"Shortcut was not created at {expected_path}")
+    return expected_path
+
+
+def create_windows_desktop_shortcut() -> str:
+    if sys.platform != "win32":
+        raise RuntimeError("Desktop shortcuts are supported on Windows.")
+    desktop_dir = get_desktop_dir()
+    lnk_path = os.path.join(desktop_dir, "Ada Desktop.lnk")
+    script_path = os.path.abspath(__file__)
+    work_dir = os.path.dirname(script_path)
+    py_dir = os.path.dirname(sys.executable)
+    pythonw = os.path.join(py_dir, "pythonw.exe")
+    target = pythonw if os.path.exists(pythonw) else sys.executable
+    icon_path = get_icon_path()
+
+    def _ps_esc(val: str) -> str:
+        return val.replace("'", "''")
+
+    ps_lines = [
+        "$ws = New-Object -ComObject WScript.Shell",
+        f"$sc = $ws.CreateShortcut('{_ps_esc(lnk_path)}')",
+        f"$sc.TargetPath = '{_ps_esc(target)}'",
+        f"$sc.Arguments = '\"{_ps_esc(script_path)}\"'",
+        f"$sc.WorkingDirectory = '{_ps_esc(work_dir)}'",
+        "$sc.Description = 'Ada Desktop Companion'",
+    ]
+    if icon_path:
+        ps_lines.append(f"$sc.IconLocation = '{_ps_esc(icon_path)},0'")
+    ps_lines.append("$sc.Save()")
+    return _run_powershell_shortcut(ps_lines, lnk_path)
+
+
+def create_windows_folder_shortcut() -> str:
+    if sys.platform != "win32":
+        raise RuntimeError("Desktop shortcuts are supported on Windows.")
+    ensure_local_data_files()
+    desktop_dir = get_desktop_dir()
+    lnk_path = os.path.join(desktop_dir, "Ada Data Folder.lnk")
+    data_dir = get_data_dir()
+
+    def _ps_esc(val: str) -> str:
+        return val.replace("'", "''")
+
+    ps_lines = [
+        "$ws = New-Object -ComObject WScript.Shell",
+        f"$sc = $ws.CreateShortcut('{_ps_esc(lnk_path)}')",
+        f"$sc.TargetPath = '{_ps_esc(data_dir)}'",
+        f"$sc.WorkingDirectory = '{_ps_esc(data_dir)}'",
+        "$sc.Description = 'Ada Desktop Data Folder (Chats, Memories, Playbook)'",
+        "$sc.Save()",
+    ]
+    return _run_powershell_shortcut(ps_lines, lnk_path)
+
+
+def load_playbook(profile: str) -> list[str]:
+    pb_path = get_playbook_path()
+    with _playbook_lock:
+        data = _read_json_safe(pb_path, dict)
+        if data is not None:
+            rules = data.get(profile, [])
+            if isinstance(rules, list):
+                return [str(r).strip()[:180] for r in rules if str(r).strip()]
+    return []
+
+
+def load_all_playbooks() -> dict[str, list[str]]:
+    pb_path = get_playbook_path()
+    with _playbook_lock:
+        data = _read_json_safe(pb_path, dict)
+        if data is not None:
+            cleaned: dict[str, list[str]] = {}
+            for prof, rules in data.items():
+                if isinstance(prof, str) and isinstance(rules, list):
+                    items = [str(r).strip()[:180] for r in rules if str(r).strip()]
+                    if items:
+                        cleaned[prof] = items
+            return cleaned
+    return {}
+
+
+def append_playbook_rule(profile: str, rule: str, auto_discovered: bool = False) -> bool:
+    clean = re.sub(r"\s+", " ", (rule or "")).strip()[:180]
+    if len(clean) < 8:
+        return False
+    pb_path = get_playbook_path()
+    with _playbook_lock:
+        data = _read_json_safe(pb_path, dict) or {}
+        existing = [str(r).strip()[:180] for r in data.get(profile, []) if str(r).strip()]
+        if any(r.lower() == clean.lower() for r in existing):
+            return False
+        if auto_discovered and len(existing) >= MAX_AUTO_CUA_RULES:
+            return False
+        existing.append(clean)
+        data[profile] = existing
+        if _write_json_safe(pb_path, data):
+            _mirror_to_backup("AdaPlaybook.json", json_data=data)
+            return True
+        return False
+
+
+def clear_playbook(profile: str | None = None):
+    pb_path = get_playbook_path()
+    with _playbook_lock:
+        if profile is None:
+            if _write_json_safe(pb_path, {}):
+                _mirror_to_backup("AdaPlaybook.json", json_data={})
+            return
+        data = _read_json_safe(pb_path, dict)
+        if data is not None and profile in data:
+            del data[profile]
+            if _write_json_safe(pb_path, data):
+                _mirror_to_backup("AdaPlaybook.json", json_data=data)
+
+
+def remove_playbook_rule(profile: str, index: int) -> bool:
+    pb_path = get_playbook_path()
+    with _playbook_lock:
+        data = _read_json_safe(pb_path, dict)
+        if data is None:
+            return False
+        rules = data.get(profile)
+        if not isinstance(rules, list) or index < 0 or index >= len(rules):
+            return False
+        rules.pop(index)
+        if rules:
+            data[profile] = rules
+        else:
+            data.pop(profile, None)
+        if _write_json_safe(pb_path, data):
+            _mirror_to_backup("AdaPlaybook.json", json_data=data)
+            return True
+        return False
+
+
+def _open_mss():
+    factory = getattr(mss, "MSS", None) or mss.mss
+    return factory()
 
 
 def get_screen_size() -> tuple[int, int]:
     if sys.platform == "win32":
         user32 = ctypes.windll.user32
         return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
-    with mss.mss() as sct:
+    with _open_mss() as sct:
         mon = sct.monitors[1]
         return mon["width"], mon["height"]
 
 
-def capture_screen_jpeg(max_width: int = 1280) -> tuple[bytes, int, int]:
-    with mss.mss() as sct:
+def capture_screen_jpeg(max_width: int = 768, quality: int = 58) -> tuple[bytes, int, int]:
+    with _open_mss() as sct:
         monitor = sct.monitors[1]
         raw = sct.grab(monitor)
         img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
@@ -166,7 +1685,7 @@ def capture_screen_jpeg(max_width: int = 1280) -> tuple[bytes, int, int]:
             ratio = max_width / float(orig_w)
             img = img.resize((max_width, int(orig_h * ratio)), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=76)
+        img.save(buf, format="JPEG", quality=quality)
         return buf.getvalue(), orig_w, orig_h
 
 
@@ -175,34 +1694,211 @@ def normalize_key(k: str) -> str:
     return KEY_ALIASES.get(clean, clean)
 
 
-def execute_cua_action(step: dict, screen_w: int, screen_h: int):
+def _to_coord(val) -> float | None:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val.strip())
+        except Exception:
+            return None
+    return None
+
+
+def _send_unicode_text_win32(text: str) -> bool:
+    if sys.platform != "win32" or not text:
+        return False
+    try:
+        PUL = ctypes.POINTER(ctypes.c_ulong)
+
+        class _KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", ctypes.c_ushort),
+                ("wScan", ctypes.c_ushort),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", PUL),
+            ]
+
+        class _MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", ctypes.c_long),
+                ("dy", ctypes.c_long),
+                ("mouseData", ctypes.c_ulong),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", PUL),
+            ]
+
+        class _HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [
+                ("uMsg", ctypes.c_ulong),
+                ("wParamL", ctypes.c_ushort),
+                ("wParamH", ctypes.c_ushort),
+            ]
+
+        class _INPUT_UNION(ctypes.Union):
+            _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+        class _INPUT(ctypes.Structure):
+            _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
+
+        SendInput = ctypes.windll.user32.SendInput
+        SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(_INPUT), ctypes.c_int]
+        SendInput.restype = ctypes.c_uint
+
+        INPUT_KEYBOARD = 1
+        KEYEVENTF_KEYUP = 0x0002
+        KEYEVENTF_UNICODE = 0x0004
+        VK_RETURN = 0x0D
+        VK_SHIFT = 0x10
+
+        def _send_vk(vk: int, keyup: bool = False):
+            flags = KEYEVENTF_KEYUP if keyup else 0
+            inp = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=None)))
+            SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+        clean_text = text.replace("\r\n", "\n").replace("\r", "\n")
+        for ch in clean_text:
+            if ch == "\n":
+                _send_vk(VK_SHIFT, False)
+                _send_vk(VK_RETURN, False)
+                _send_vk(VK_RETURN, True)
+                _send_vk(VK_SHIFT, True)
+                time.sleep(0.015)
+                continue
+            code = ord(ch)
+            units = [code] if code <= 0xFFFF else [
+                0xD800 + ((code - 0x10000) >> 10),
+                0xDC00 + ((code - 0x10000) & 0x3FF),
+            ]
+            for u in units:
+                down = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None)))
+                up = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=None)))
+                SendInput(1, ctypes.byref(down), ctypes.sizeof(_INPUT))
+                SendInput(1, ctypes.byref(up), ctypes.sizeof(_INPUT))
+            time.sleep(0.008)
+        return True
+    except Exception:
+        return False
+
+
+def _type_text_cleanly(text: str, clipboard_setter=None, prefer_paste: bool = False) -> bool:
+    clean = str(text or "")
+    if not clean:
+        return False
+    has_complex = (
+        len(clean) > 10
+        or "\n" in clean
+        or any(not (c.islower() or c.isdigit() or c == " ") for c in clean)
+    )
+    if (prefer_paste or has_complex) and clipboard_setter is not None and pydirectinput is not None:
+        try:
+            if clipboard_setter(clean):
+                time.sleep(0.04)
+                pydirectinput.keyDown("ctrl")
+                time.sleep(0.05)
+                pydirectinput.press("v")
+                time.sleep(0.04)
+                pydirectinput.keyUp("ctrl")
+                time.sleep(0.06)
+                return True
+        except Exception:
+            try:
+                pydirectinput.keyUp("ctrl")
+            except Exception:
+                pass
+    if sys.platform == "win32" and _send_unicode_text_win32(clean):
+        return True
+    if pydirectinput is not None:
+        pydirectinput.write(clean, interval=0.03)
+        return True
+    return False
+
+
+def _square_to_norm_xy(sq_name: str, board_box, bottom_color: str = "white"):
+    if not isinstance(sq_name, str) or len(sq_name.strip()) != 2:
+        return None
+    sq = sq_name.strip().lower()
+    if sq[0] not in "abcdefgh" or sq[1] not in "12345678":
+        return None
+    if not isinstance(board_box, (list, tuple)) or len(board_box) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = [float(v) for v in board_box]
+    except Exception:
+        return None
+    if x1 <= x0 + 40 or y1 <= y0 + 40:
+        return None
+    col = "abcdefgh".index(sq[0])
+    rank = int(sq[1])
+    is_black_bottom = str(bottom_color or "white").strip().lower().startswith("b")
+    vx = (7 - col) if is_black_bottom else col
+    vy = (rank - 1) if is_black_bottom else (8 - rank)
+    nx = x0 + (vx + 0.5) * (x1 - x0) / 8.0
+    ny = y0 + (vy + 0.5) * (y1 - y0) / 8.0
+    return (max(0.0, min(1000.0, nx)), max(0.0, min(1000.0, ny)))
+
+
+def _reliable_click(px: int, py: int, hold_s: float = 0.045):
+    pydirectinput.moveTo(px, py)
+    time.sleep(0.04)
+    pydirectinput.mouseDown()
+    time.sleep(hold_s)
+    pydirectinput.mouseUp()
+
+
+def execute_cua_action(step: dict, screen_w: int, screen_h: int, clipboard_setter=None, profile: str = "generic") -> bool:
     if pydirectinput is None:
         raise RuntimeError("pydirectinput is not installed.")
     action = (step.get("action") or "wait").lower().strip()
-    nx = step.get("x")
-    ny = step.get("y")
-    px = int(max(0, min(screen_w - 1, round((nx / 1000.0) * screen_w)))) if isinstance(nx, (int, float)) else None
-    py = int(max(0, min(screen_h - 1, round((ny / 1000.0) * screen_h)))) if isinstance(ny, (int, float)) else None
 
-    if action == "click" and px is not None and py is not None:
-        pydirectinput.moveTo(px, py)
-        time.sleep(0.04)
-        pydirectinput.click(px, py)
-    elif action == "double_click" and px is not None and py is not None:
+    # Exact square geometry resolution for Chess CUA
+    if profile == "chess" and step.get("boardBox"):
+        bbox = step.get("boardBox")
+        bcol = step.get("bottomColor") or "white"
+        f_pt = _square_to_norm_xy(step.get("fromSquare") or "", bbox, bcol)
+        t_pt = _square_to_norm_xy(step.get("toSquare") or "", bbox, bcol)
+        if f_pt is not None:
+            step["x"], step["y"] = round(f_pt[0], 1), round(f_pt[1], 1)
+        if t_pt is not None:
+            step["endX"], step["endY"] = round(t_pt[0], 1), round(t_pt[1], 1)
+
+    nx = _to_coord(step.get("x"))
+    ny = _to_coord(step.get("y"))
+    px = int(max(0, min(screen_w - 1, round((nx / 1000.0) * screen_w)))) if nx is not None else None
+    py = int(max(0, min(screen_h - 1, round((ny / 1000.0) * screen_h)))) if ny is not None else None
+
+    if action in ("click", "double_click", "right_click", "move", "drag", "move_piece") and (px is None or py is None):
+        return False
+
+    if action == "move_piece":
+        ex_n = _to_coord(step.get("endX"))
+        ey_n = _to_coord(step.get("endY"))
+        if ex_n is None or ey_n is None:
+            return False
+        ex = int(max(0, min(screen_w - 1, round((ex_n / 1000.0) * screen_w))))
+        ey = int(max(0, min(screen_h - 1, round((ey_n / 1000.0) * screen_h))))
+        _reliable_click(px, py)
+        time.sleep(0.16)
+        _reliable_click(ex, ey)
+    elif action == "click":
+        _reliable_click(px, py)
+    elif action == "double_click":
         pydirectinput.moveTo(px, py)
         time.sleep(0.04)
         pydirectinput.doubleClick(px, py)
-    elif action == "right_click" and px is not None and py is not None:
+    elif action == "right_click":
         pydirectinput.moveTo(px, py)
         time.sleep(0.04)
         pydirectinput.rightClick(px, py)
-    elif action == "move" and px is not None and py is not None:
+    elif action == "move":
         pydirectinput.moveTo(px, py)
-    elif action == "drag" and px is not None and py is not None:
-        ex_n = step.get("endX", nx)
-        ey_n = step.get("endY", ny)
-        ex = int(max(0, min(screen_w - 1, round((ex_n / 1000.0) * screen_w))))
-        ey = int(max(0, min(screen_h - 1, round((ey_n / 1000.0) * screen_h))))
+    elif action == "drag":
+        ex_n = _to_coord(step.get("endX"))
+        ey_n = _to_coord(step.get("endY"))
+        ex = int(max(0, min(screen_w - 1, round(((ex_n if ex_n is not None else nx) / 1000.0) * screen_w))))
+        ey = int(max(0, min(screen_h - 1, round(((ey_n if ey_n is not None else ny) / 1000.0) * screen_h))))
         pydirectinput.moveTo(px, py)
         pydirectinput.mouseDown()
         time.sleep(0.06)
@@ -224,14 +1920,31 @@ def execute_cua_action(step: dict, screen_w: int, screen_h: int):
         time.sleep(0.05)
         for k in reversed(keys):
             pydirectinput.keyUp(k)
-    elif action == "type" and step.get("text"):
-        pydirectinput.write(str(step["text"]), interval=0.03)
+    elif action in ("type", "type_and_send") and step.get("text"):
+        if px is not None and py is not None:
+            pydirectinput.moveTo(px, py)
+            time.sleep(0.04)
+            pydirectinput.click(px, py)
+            time.sleep(0.08)
+        typed = _type_text_cleanly(
+            str(step["text"]),
+            clipboard_setter=clipboard_setter,
+            prefer_paste=(profile == "browser_chat"),
+        )
+        if not typed:
+            return False
+        if action == "type_and_send" or bool(step.get("submit")) or bool(step.get("pressEnter")):
+            time.sleep(0.08)
+            pydirectinput.press("enter")
     elif action == "scroll" and sys.platform == "win32":
         delta = int(step.get("scrollDelta") or -120)
         ctypes.windll.user32.mouse_event(0x0800, 0, 0, delta, 0)
     elif action == "wait":
         dur_s = max(0.2, min(4.0, (step.get("durationMs") or 800) / 1000.0))
         time.sleep(dur_s)
+    else:
+        return False
+    return True
 
 
 # --- Firestore REST Helpers (Shared Memory Sync with Work Ada & Website Ada) ---
@@ -281,7 +1994,35 @@ def _parse_fs_turns_array(field: dict) -> list[dict]:
     return out
 
 
-def fetch_shared_bridge() -> dict:
+def load_bridge_cache() -> dict:
+    empty = {"coreMemory": [], "workAdaNotes": [], "websiteChatRecent": [], "desktopChatRecent": []}
+    with _bridge_cache_lock:
+        data = _read_json_safe(get_bridge_cache_path(), dict)
+    if not data:
+        return empty
+    return {
+        "coreMemory": data.get("coreMemory") if isinstance(data.get("coreMemory"), list) else [],
+        "workAdaNotes": data.get("workAdaNotes") if isinstance(data.get("workAdaNotes"), list) else [],
+        "websiteChatRecent": data.get("websiteChatRecent") if isinstance(data.get("websiteChatRecent"), list) else [],
+        "desktopChatRecent": data.get("desktopChatRecent") if isinstance(data.get("desktopChatRecent"), list) else [],
+    }
+
+
+def save_bridge_cache(bridge: dict):
+    if not isinstance(bridge, dict):
+        return
+    clean = {
+        "coreMemory": bridge.get("coreMemory") if isinstance(bridge.get("coreMemory"), list) else [],
+        "workAdaNotes": bridge.get("workAdaNotes") if isinstance(bridge.get("workAdaNotes"), list) else [],
+        "websiteChatRecent": bridge.get("websiteChatRecent") if isinstance(bridge.get("websiteChatRecent"), list) else [],
+        "desktopChatRecent": bridge.get("desktopChatRecent") if isinstance(bridge.get("desktopChatRecent"), list) else [],
+    }
+    with _bridge_cache_lock:
+        if _write_json_safe(get_bridge_cache_path(), clean):
+            _mirror_to_backup("bridge_cache.json", json_data=clean)
+
+
+def _try_fetch_live_bridge() -> dict | None:
     empty = {"coreMemory": [], "workAdaNotes": [], "websiteChatRecent": [], "desktopChatRecent": []}
     try:
         resp = requests.get(FIRESTORE_BRIDGE_URL, timeout=2.5)
@@ -289,34 +2030,81 @@ def fetch_shared_bridge() -> dict:
             return empty
         resp.raise_for_status()
         fields = resp.json().get("fields", {})
-        return {
+        bridge = {
             "coreMemory": _parse_fs_string_array(fields.get("coreMemory")),
             "workAdaNotes": _parse_fs_notes_array(fields.get("workAdaNotes")),
             "websiteChatRecent": _parse_fs_turns_array(fields.get("websiteChatRecent")),
             "desktopChatRecent": _parse_fs_turns_array(fields.get("desktopChatRecent")),
         }
+        save_bridge_cache(bridge)
+        return bridge
     except Exception:
-        return empty
+        return None
 
 
-def push_desktop_turn_to_bridge(doc_text: str, ada_text: str):
+def fetch_shared_bridge() -> dict:
+    live = _try_fetch_live_bridge()
+    if live is not None:
+        return live
+    return load_bridge_cache()
+
+
+def load_offline_sync_queue() -> list[dict]:
+    with _sync_queue_lock:
+        raw = _read_json_safe(get_offline_queue_path(), list) or []
+    out = []
+    for item in raw:
+        if isinstance(item, dict) and (str(item.get("doc") or "").strip() or str(item.get("ada") or "").strip()):
+            out.append({
+                "time": str(item.get("time") or now_iso()),
+                "doc": str(item.get("doc") or "")[:320],
+                "ada": str(item.get("ada") or "")[:420],
+            })
+    return out
+
+
+def enqueue_offline_turn(doc_text: str, ada_text: str, turn_time: str = "") -> int:
+    clean_doc = (doc_text or "").strip()[:320]
+    clean_ada = (ada_text or "").strip()[:420]
+    if not clean_doc and not clean_ada:
+        return len(load_offline_sync_queue())
+    entry = {
+        "time": turn_time or now_iso(),
+        "doc": clean_doc,
+        "ada": clean_ada,
+    }
+    with _sync_queue_lock:
+        raw = _read_json_safe(get_offline_queue_path(), list) or []
+        key = f"{clean_doc.lower()}|{clean_ada.lower()}"
+        if not any(
+            isinstance(x, dict)
+            and f"{str(x.get('doc') or '').lower()}|{str(x.get('ada') or '').lower()}" == key
+            for x in raw[-5:]
+        ):
+            raw.append(entry)
+        raw = raw[-120:]
+        if _write_json_safe(get_offline_queue_path(), raw):
+            _mirror_to_backup("offline_sync_queue.json", json_data=raw)
+        return len(raw)
+
+
+def flush_offline_sync_queue() -> tuple[int, int]:
+    pending = load_offline_sync_queue()
+    if not pending:
+        return 0, 0
+    current = _try_fetch_live_bridge()
+    if current is None:
+        return 0, len(pending)
     try:
-        current = fetch_shared_bridge()
-        turns = list(current.get("desktopChatRecent", []))
-        turns.append({
-            "time": now_iso(),
-            "doc": doc_text.strip()[:320],
-            "ada": ada_text.strip()[:420],
-        })
-        # Deduplicate while keeping newest order, capped to 16 turns
+        turns = list(current.get("desktopChatRecent", [])) + list(pending)
         seen = set()
         deduped = []
         for t in reversed(turns):
-            key = f"{t.get('doc', '').lower()}|{t.get('ada', '').lower()}"
+            key = f"{str(t.get('doc') or '').lower()}|{str(t.get('ada') or '').lower()}"
             if key not in seen:
                 seen.add(key)
                 deduped.append(t)
-        deduped = list(reversed(deduped))[-16:]
+        deduped = list(reversed(deduped))[-40:]
 
         payload = {
             "fields": {
@@ -325,30 +2113,271 @@ def push_desktop_turn_to_bridge(doc_text: str, ada_text: str):
                 }
             }
         }
-        requests.patch(
+        resp = requests.patch(
             f"{FIRESTORE_BRIDGE_URL}?updateMask.fieldPaths=desktopChatRecent",
             json=payload,
             timeout=3.5,
+        )
+        resp.raise_for_status()
+
+        current["desktopChatRecent"] = deduped
+        save_bridge_cache(current)
+
+        flushed_keys = {
+            f"{str(p.get('doc') or '').lower()}|{str(p.get('ada') or '').lower()}|{str(p.get('time') or '')}"
+            for p in pending
+        }
+        with _sync_queue_lock:
+            cur_raw = _read_json_safe(get_offline_queue_path(), list) or []
+            remaining = [
+                item for item in cur_raw
+                if isinstance(item, dict)
+                and f"{str(item.get('doc') or '').lower()}|{str(item.get('ada') or '').lower()}|{str(item.get('time') or '')}" not in flushed_keys
+            ]
+            if _write_json_safe(get_offline_queue_path(), remaining):
+                _mirror_to_backup("offline_sync_queue.json", json_data=remaining)
+            rem_count = len(remaining)
+        return len(pending), rem_count
+    except Exception:
+        return 0, len(pending)
+
+
+def push_desktop_turn_to_bridge(doc_text: str, ada_text: str, turn_time: str = "") -> bool:
+    enqueue_offline_turn(doc_text, ada_text, turn_time=turn_time)
+    _synced, remaining = flush_offline_sync_queue()
+    return remaining == 0
+
+
+def fetch_ada_council() -> dict:
+    empty = {"updatedAt": "", "pendingRoundId": "", "desktopHeartbeatAt": "", "messages": []}
+    try:
+        resp = requests.get(FIRESTORE_COUNCIL_URL, timeout=2.5)
+        if resp.status_code == 404:
+            return empty
+        resp.raise_for_status()
+        fields = resp.json().get("fields", {})
+        msgs = []
+        for v in (fields.get("messages") or {}).get("arrayValue", {}).get("values", []):
+            mf = (v or {}).get("mapValue", {}).get("fields", {})
+            txt = (mf.get("text") or {}).get("stringValue", "").strip()
+            if not txt:
+                continue
+            msgs.append({
+                "id": (mf.get("id") or {}).get("stringValue", ""),
+                "sender": (mf.get("sender") or {}).get("stringValue", "doc"),
+                "senderLabel": (mf.get("senderLabel") or {}).get("stringValue", "Ada"),
+                "text": txt,
+                "time": (mf.get("time") or {}).get("stringValue", ""),
+            })
+        return {
+            "updatedAt": (fields.get("updatedAt") or {}).get("stringValue", ""),
+            "pendingRoundId": (fields.get("pendingRoundId") or {}).get("stringValue", ""),
+            "desktopHeartbeatAt": (fields.get("desktopHeartbeatAt") or {}).get("stringValue", ""),
+            "messages": msgs,
+        }
+    except Exception:
+        return empty
+
+
+def send_council_heartbeat(clear_pending: bool = False):
+    try:
+        fields = {"desktopHeartbeatAt": _fs_str(now_iso())}
+        mask = "updateMask.fieldPaths=desktopHeartbeatAt"
+        if clear_pending:
+            fields["pendingRoundId"] = _fs_str("")
+            mask += "&updateMask.fieldPaths=pendingRoundId"
+        requests.patch(
+            f"{FIRESTORE_COUNCIL_URL}?{mask}",
+            json={"fields": fields},
+            timeout=2.5,
         )
     except Exception:
         pass
 
 
-def format_bridge_memory_prompt(bridge: dict) -> str:
+def post_council_message(sender: str, sender_label: str, text: str, clear_pending: bool = True) -> dict:
+    clean = (text or "").strip()[:1200]
+    if not clean:
+        return fetch_ada_council()
+    current = fetch_ada_council()
+    msgs = list(current.get("messages", []))
+    ts = now_iso()
+    new_msg = {
+        "id": f"{sender}-{int(time.time() * 1000)}",
+        "sender": sender,
+        "senderLabel": sender_label,
+        "text": clean,
+        "time": ts,
+    }
+    msgs.append(new_msg)
+    msgs = msgs[-40:]
+    payload_fields = {
+        "updatedAt": _fs_str(ts),
+        "desktopHeartbeatAt": _fs_str(ts),
+        "messages": {
+            "arrayValue": {
+                "values": [
+                    {
+                        "mapValue": {
+                            "fields": {
+                                "id": _fs_str(m.get("id") or f"{m.get('sender', 'doc')}-{idx}"),
+                                "sender": _fs_str(m.get("sender") or "doc"),
+                                "senderLabel": _fs_str(m.get("senderLabel") or "Ada"),
+                                "text": _fs_str(m.get("text") or ""),
+                                "time": _fs_str(m.get("time") or ts),
+                            }
+                        }
+                    }
+                    for idx, m in enumerate(msgs)
+                ]
+            }
+        },
+    }
+    mask = "updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=desktopHeartbeatAt&updateMask.fieldPaths=messages"
+    if clear_pending:
+        payload_fields["pendingRoundId"] = _fs_str("")
+        mask += "&updateMask.fieldPaths=pendingRoundId"
+    requests.patch(
+        f"{FIRESTORE_COUNCIL_URL}?{mask}",
+        json={"fields": payload_fields},
+        timeout=4.0,
+    )
+    return {
+        "updatedAt": ts,
+        "pendingRoundId": "" if clear_pending else current.get("pendingRoundId", ""),
+        "desktopHeartbeatAt": ts,
+        "messages": msgs,
+    }
+
+
+def push_playbook_to_work_ada() -> tuple[int, int]:
+    all_pb = load_all_playbooks()
+    total_rules = sum(len(v) for v in all_pb.values())
+    profile_fields = {
+        prof: {"arrayValue": {"values": [_fs_str(r) for r in rules]}}
+        for prof, rules in all_pb.items()
+    }
+    payload = {
+        "fields": {
+            "playbookSentAt": _fs_str(now_iso()),
+            "playbookTotalRules": _fs_str(str(total_rules)),
+            "playbook": {"mapValue": {"fields": profile_fields}},
+        }
+    }
+    resp = requests.patch(
+        f"{FIRESTORE_INBOX_URL}?updateMask.fieldPaths=playbookSentAt&updateMask.fieldPaths=playbookTotalRules&updateMask.fieldPaths=playbook",
+        json=payload,
+        timeout=5.0,
+    )
+    resp.raise_for_status()
+    return len(all_pb), total_rules
+
+
+def push_memories_to_work_ada(chat_history: list[dict]) -> tuple[int, int]:
+    mems = load_local_memories()
+    recent_msgs = list(chat_history or [])[-60:]
+    archive_values = [
+        {
+            "mapValue": {
+                "fields": {
+                    "role": _fs_str(str(m.get("role", "user"))[:16]),
+                    "text": _fs_str(str(m.get("text", ""))[:500]),
+                }
+            }
+        }
+        for m in recent_msgs
+        if isinstance(m, dict) and str(m.get("text", "")).strip()
+    ]
+    payload = {
+        "fields": {
+            "memoriesSentAt": _fs_str(now_iso()),
+            "localMemories": {"arrayValue": {"values": [_fs_str(m) for m in mems]}},
+            "chatArchive": {"arrayValue": {"values": archive_values}},
+        }
+    }
+    resp = requests.patch(
+        f"{FIRESTORE_INBOX_URL}?updateMask.fieldPaths=memoriesSentAt&updateMask.fieldPaths=localMemories&updateMask.fieldPaths=chatArchive",
+        json=payload,
+        timeout=6.0,
+    )
+    resp.raise_for_status()
+    return len(mems), len(archive_values)
+
+
+_telemetry_lock = threading.Lock()
+_telemetry_events: list[dict] = []
+
+
+def push_cua_telemetry(event_type: str, profile: str, step_num: int, message: str):
+    def _worker():
+        try:
+            ev = {
+                "time": now_iso(),
+                "type": str(event_type)[:32],
+                "profile": str(profile)[:32],
+                "step": str(step_num),
+                "message": str(message)[:360],
+            }
+            with _telemetry_lock:
+                _telemetry_events.append(ev)
+                recent = list(_telemetry_events[-25:])
+            payload = {
+                "fields": {
+                    "updatedAt": _fs_str(ev["time"]),
+                    "lastType": _fs_str(ev["type"]),
+                    "lastProfile": _fs_str(ev["profile"]),
+                    "lastStep": _fs_str(ev["step"]),
+                    "lastMessage": _fs_str(ev["message"]),
+                    "events": {
+                        "arrayValue": {
+                            "values": [
+                                {
+                                    "mapValue": {
+                                        "fields": {
+                                            "time": _fs_str(item["time"]),
+                                            "type": _fs_str(item["type"]),
+                                            "profile": _fs_str(item["profile"]),
+                                            "step": _fs_str(item["step"]),
+                                            "message": _fs_str(item["message"]),
+                                        }
+                                    }
+                                }
+                                for item in recent
+                            ]
+                        }
+                    },
+                }
+            }
+            requests.patch(
+                f"{FIRESTORE_TELEMETRY_URL}?updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=lastType&updateMask.fieldPaths=lastProfile&updateMask.fieldPaths=lastStep&updateMask.fieldPaths=lastMessage&updateMask.fieldPaths=events",
+                json=payload,
+                timeout=3.0,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def format_bridge_memory_prompt(bridge: dict, include_desktop_recent: bool = False) -> str:
     parts = []
     if bridge.get("coreMemory"):
-        parts.append("Core Shared Context:\n" + "\n".join(f"- {m}" for m in bridge["coreMemory"][:12]))
+        clean_core = [m for m in bridge["coreMemory"][:12] if "tux jr" not in m.lower()]
+        if clean_core:
+            parts.append("Core Shared Context:\n" + "\n".join(f"- {m}" for m in clean_core))
     if bridge.get("workAdaNotes"):
-        parts.append(
-            "Recent Notes from Work Ada (AI Studio):\n"
-            + "\n".join(f"- {n.get('note', '')}" for n in bridge["workAdaNotes"][-8:])
-        )
+        clean_notes = [
+            n.get("note", "") for n in bridge["workAdaNotes"][-8:]
+            if "tux jr" not in (n.get("note", "")).lower() and "chess bet" not in (n.get("note", "")).lower()
+        ]
+        if clean_notes:
+            parts.append("Recent Notes from Work Ada (AI Studio):\n" + "\n".join(f"- {n}" for n in clean_notes))
     if bridge.get("websiteChatRecent"):
         parts.append(
             "Recent Website Lounge Chat:\n"
-            + "\n".join(f"- Doc: \"{t.get('doc', '')}\" -> Ada: \"{t.get('ada', '')}\"" for t in bridge["websiteChatRecent"][-5:])
+            + "\n".join(f"- Doc: \"{t.get('doc', '')}\" -> Ada: \"{t.get('ada', '')}\"" for t in bridge["websiteChatRecent"][-3:])
         )
-    if bridge.get("desktopChatRecent"):
+    if include_desktop_recent and bridge.get("desktopChatRecent"):
         parts.append(
             "Recent Desktop Chat:\n"
             + "\n".join(f"- Doc: \"{t.get('doc', '')}\" -> Ada: \"{t.get('ada', '')}\"" for t in bridge["desktopChatRecent"][-5:])
@@ -358,274 +2387,1135 @@ def format_bridge_memory_prompt(bridge: dict) -> str:
 
 class AdaDesktopApp:
     def __init__(self, root: tk.Tk):
+        ensure_local_data_files()
         self.root = root
-        self.root.title("Ada Desktop ✨ (Doc & Ada Companion)")
-        self.root.geometry("540x680")
-        self.root.configure(bg="#14110f")
-        self.root.minsize(420, 500)
+        self.root.title("Ada Desktop - Doc & Ada Companion")
+        self._apply_window_icon(self.root)
+        scr_h = max(600, self.root.winfo_screenheight())
+        scr_w = max(800, self.root.winfo_screenwidth())
+        init_w = min(scr_w - 40, max(960, min(1240, int(scr_w * 0.80))))
+        init_h = min(scr_h - 60, max(720, min(960, int(scr_h * 0.88))))
+        pos_x = max(0, (scr_w - init_w) // 2)
+        pos_y = max(4, (scr_h - init_h) // 2)
+        self.root.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+        self.root.minsize(640, min(520, int(scr_h * 0.65)))
+
+        self.style = ttk.Style(self.root)
+        self.night_mode_var = tk.BooleanVar(value=load_night_mode_pref())
 
         self.ui_queue: queue.Queue = queue.Queue()
         self.api_key = load_saved_api_key()
         self.client = self._make_client(self.api_key) if self.api_key else None
-        self.chat_history: list[dict] = []
-        self.shared_bridge: dict = {"coreMemory": [], "workAdaNotes": [], "websiteChatRecent": [], "desktopChatRecent": []}
+        self.slm_engine = LocalSLMEngine()
+        self.chat_history: list[dict] = load_local_chat_history()
+        self.shared_bridge: dict = load_bridge_cache()
 
         self.cua_running = False
         self.cua_stop_event = threading.Event()
-        self.see_screen_var = tk.BooleanVar(value=True)
+        self.watch_running = False
+        self.watch_stop_event = threading.Event()
+        self._help_paused = False
+        self._help_resume_event = threading.Event()
+        self._help_answer_text = ""
+        self._help_save_pb = True
+        self._window_bounds = (0, 0, 0, 0)
+        self._unavailable_models: set[str] = set()
+        self.see_screen_var = tk.BooleanVar(value=False)
         self.voice_var = tk.BooleanVar(value=False)
         self.topmost_var = tk.BooleanVar(value=False)
+        self.overnight_var = tk.BooleanVar(value=True)
+        self.pause_on_stuck_var = tk.BooleanVar(value=True)
+        self.help_save_pb_var = tk.BooleanVar(value=True)
+        self.council_auto_var = tk.BooleanVar(value=load_council_auto_pref())
         self.game_var = tk.StringVar(value="generic")
 
         self._tts_lock = threading.Lock()
         self._tts_queue: queue.Queue = queue.Queue()
         self._sending = False
+        self._council_busy = False
+        self._last_replied_council_round = ""
+        self._last_replied_council_msg_id = ""
+        self._council_poll_seeded = False
+        self._last_council_reply_ts = 0.0
+        self._active_view = "chat"
+        self._sub_view: tk.Widget | None = None
+        self._view_cleanup_cb = None
+        self._theme_callbacks: list = []
+        self._council_refresh_cb = None
+        self._slm_view_refresh_cb = None
         self._build_ui()
+        self._apply_theme()
 
-        if not self.api_key:
+        try:
+            self.root.bind("<Escape>", self._on_escape_key)
+        except Exception:
+            pass
+
+        if self.chat_history:
+            self._append_system(f"Restored local Desktop chat memory ({len(self.chat_history)} message(s) saved on your PC):")
+            for item in self.chat_history[-8:]:
+                self._append_chat("Doc" if item["role"] == "user" else "Ada", item["text"])
+
+        slm_cfg = load_slm_settings()
+        has_local_slm = bool(
+            _normalize_openai_base_url(slm_cfg.get("custom_url") or "")
+            or (os.path.isfile(get_slm_server_exe_path()) and resolve_slm_model_path(slm_cfg))
+        )
+        if not self.api_key and slm_cfg.get("brain_mode") != "local" and not has_local_slm:
             self.root.after(200, self.prompt_for_api_key)
+        elif slm_cfg.get("brain_mode") == "local" or (not self.api_key and has_local_slm):
+            hw_note = f"{int(slm_cfg.get('gpu_offload_pct', 50))}% GPU mode" if (int(slm_cfg.get("gpu_offload_pct", 50)) > 0 and self.slm_engine.supports_gpu()) else "0 MB GPU VRAM"
+            self._append_system(f"Ada Desktop ready in Local Offline AI mode ({hw_note})!")
         else:
             self._append_system("Ada Desktop ready! Syncing shared memories with Work Ada & Website Ada...")
 
         threading.Thread(target=self._tts_worker_loop, daemon=True).start()
         threading.Thread(target=self._refresh_bridge_bg, daemon=True).start()
+        threading.Thread(target=self._council_poll_loop, daemon=True).start()
         self.root.after(80, self._process_ui_queue)
 
-    def _build_ui(self):
-        # Top Header
-        header = tk.Frame(self.root, bg="#1c1917", padx=12, pady=10, highlightbackground="#292524", highlightthickness=1)
-        header.pack(fill=tk.X)
+    def _on_escape_key(self, _event=None):
+        if self._active_view != "chat" and not self._help_paused:
+            self._show_chat_view()
 
-        left_hdr = tk.Frame(header, bg="#1c1917")
+    def _view_alive(self, widget: tk.Widget | None, view_name: str) -> bool:
+        if self._active_view != view_name or widget is None:
+            return False
+        try:
+            return bool(widget.winfo_exists())
+        except Exception:
+            return False
+
+    def _ensure_min_window_size(self, min_w: int, min_h: int):
+        try:
+            if sys.platform == "win32" and str(self.root.state()) == "zoomed":
+                return
+        except Exception:
+            pass
+        try:
+            self.root.update_idletasks()
+            scr_w = max(800, self.root.winfo_screenwidth())
+            scr_h = max(600, self.root.winfo_screenheight())
+            target_w = min(scr_w - 32, min_w)
+            target_h = min(scr_h - 56, min_h)
+            cur_w = max(1, self.root.winfo_width())
+            cur_h = max(1, self.root.winfo_height())
+            if cur_w < target_w or cur_h < target_h:
+                new_w = max(cur_w, target_w)
+                new_h = max(cur_h, target_h)
+                pos_x = max(0, (scr_w - new_w) // 2)
+                pos_y = max(4, (scr_h - new_h) // 2)
+                self.root.geometry(f"{new_w}x{new_h}+{pos_x}+{pos_y}")
+        except Exception:
+            pass
+
+    def _show_chat_view(self):
+        if self._view_cleanup_cb is not None:
+            try:
+                self._view_cleanup_cb()
+            except Exception:
+                pass
+            self._view_cleanup_cb = None
+        if self._sub_view is not None:
+            try:
+                self._sub_view.destroy()
+            except Exception:
+                pass
+            self._sub_view = None
+        self._theme_callbacks.clear()
+        self._council_refresh_cb = None
+        self._slm_view_refresh_cb = None
+        self._active_view = "chat"
+        if hasattr(self, "_header_frame") and not self._header_frame.winfo_ismapped():
+            self._header_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        if hasattr(self, "_chat_view") and not self._chat_view.winfo_ismapped():
+            self._chat_view.pack(fill=tk.BOTH, expand=True)
+        try:
+            self.msg_entry.focus_set()
+        except Exception:
+            pass
+
+    def _open_sub_page(
+        self,
+        view_id: str,
+        title: str,
+        subtitle: str = "",
+        scrollable: bool = False,
+        min_w: int = 920,
+        min_h: int = 680,
+    ):
+        if self._view_cleanup_cb is not None:
+            try:
+                self._view_cleanup_cb()
+            except Exception:
+                pass
+            self._view_cleanup_cb = None
+        if self._sub_view is not None:
+            try:
+                self._sub_view.destroy()
+            except Exception:
+                pass
+            self._sub_view = None
+        self._theme_callbacks.clear()
+        self._council_refresh_cb = None
+        self._slm_view_refresh_cb = None
+
+        self._ensure_min_window_size(min_w, min_h)
+
+        if hasattr(self, "_header_frame") and self._header_frame.winfo_ismapped():
+            self._header_frame.grid_remove()
+        if hasattr(self, "_chat_view") and self._chat_view.winfo_ismapped():
+            self._chat_view.pack_forget()
+
+        self._active_view = view_id
+        page = ttk.Frame(self._stage)
+        page.pack(fill=tk.BOTH, expand=True)
+        self._sub_view = page
+
+        nav_bar = ttk.Frame(page)
+        nav_bar.pack(fill=tk.X, pady=(0, 8))
+
+        ttk.Button(
+            nav_bar,
+            text="← Back to Chat",
+            command=self._show_chat_view,
+        ).pack(side=tk.LEFT)
+
+        ttk.Checkbutton(
+            nav_bar,
+            text="Night",
+            variable=self.night_mode_var,
+            command=self._toggle_night_mode,
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+
+        title_col = ttk.Frame(nav_bar)
+        title_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(10, 0))
+        ttk.Label(title_col, text=title, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        if subtitle:
+            sub_lbl = ttk.Label(title_col, text=subtitle, font=("Segoe UI", 9))
+            sub_lbl.pack(anchor="w")
+            nav_bar.bind("<Configure>", lambda e, l=sub_lbl: l.configure(wraplength=max(260, e.width - 230)))
+
+        ttk.Separator(page, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=(0, 8))
+
+        if not scrollable:
+            body = ttk.Frame(page)
+            body.pack(fill=tk.BOTH, expand=True)
+            return page, body
+
+        pal = self._theme_palette()
+        scroll_shell = ttk.Frame(page)
+        scroll_shell.pack(fill=tk.BOTH, expand=True)
+        vbar = ttk.Scrollbar(scroll_shell, orient=tk.VERTICAL)
+        vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        sc_canvas = tk.Canvas(
+            scroll_shell,
+            bg=pal["bg"],
+            highlightthickness=0,
+            borderwidth=0,
+            yscrollcommand=vbar.set,
+        )
+        sc_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vbar.configure(command=sc_canvas.yview)
+
+        init_inner_w = max(540, (self.root.winfo_width() or 980) - 48)
+        inner = ttk.Frame(sc_canvas, padding=(2, 2, 10, 10))
+        win_id = sc_canvas.create_window((0, 0), window=inner, anchor="nw", width=init_inner_w)
+
+        def _sync_scroll(_e=None):
+            try:
+                if sc_canvas.winfo_exists():
+                    sc_canvas.configure(scrollregion=sc_canvas.bbox("all"))
+            except Exception:
+                pass
+
+        def _fit_width(e):
+            try:
+                if sc_canvas.winfo_exists():
+                    sc_canvas.itemconfigure(win_id, width=max(360, e.width))
+            except Exception:
+                pass
+
+        inner.bind("<Configure>", _sync_scroll)
+        sc_canvas.bind("<Configure>", _fit_width)
+
+        def _on_wheel(e):
+            try:
+                if not sc_canvas.winfo_exists():
+                    return
+                delta = int(-1 * (e.delta / 120)) if getattr(e, "delta", 0) else 0
+                if delta:
+                    sc_canvas.yview_scroll(delta, "units")
+            except Exception:
+                pass
+
+        def _bind_wheel(_e=None):
+            try:
+                sc_canvas.bind_all("<MouseWheel>", _on_wheel)
+            except Exception:
+                pass
+
+        def _unbind_wheel(_e=None):
+            try:
+                sc_canvas.unbind_all("<MouseWheel>")
+            except Exception:
+                pass
+
+        sc_canvas.bind("<Enter>", _bind_wheel)
+        sc_canvas.bind("<Leave>", _unbind_wheel)
+        self._view_cleanup_cb = _unbind_wheel
+        self._theme_callbacks.append(lambda p, c=sc_canvas: c.configure(bg=p["bg"]))
+        return page, inner
+
+    def _build_ui(self):
+        main_frame = ttk.Frame(self.root, padding=10)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        main_frame.columnconfigure(0, weight=1)
+        main_frame.rowconfigure(0, weight=0)
+        main_frame.rowconfigure(1, weight=1, minsize=180)
+
+        # Top Header (visible in Chat view; hidden when sub-pages take 100% of the window)
+        header = ttk.Frame(main_frame)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        self._header_frame = header
+
+        hdr_top = ttk.Frame(header)
+        hdr_top.pack(fill=tk.X)
+
+        left_hdr = ttk.Frame(hdr_top)
         left_hdr.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        tk.Label(
+        ttk.Label(
             left_hdr,
-            text="Ada Desktop ✨",
-            bg="#1c1917",
-            fg="#fbbf24",
+            text="Ada Desktop",
             font=("Segoe UI", 12, "bold"),
         ).pack(anchor="w")
 
-        self.status_lbl = tk.Label(
+        self.status_lbl = ttk.Label(
             left_hdr,
             text="Ship Core + Desktop Companion · Zero WSL 2",
-            bg="#1c1917",
-            fg="#a8a29e",
             font=("Segoe UI", 8),
         )
         self.status_lbl.pack(anchor="w")
 
-        btn_row = tk.Frame(header, bg="#1c1917")
+        btn_row = ttk.Frame(hdr_top)
         btn_row.pack(side=tk.RIGHT)
 
-        tk.Checkbutton(
+        ttk.Checkbutton(
+            btn_row,
+            text="Night",
+            variable=self.night_mode_var,
+            command=self._toggle_night_mode,
+        ).pack(side=tk.LEFT, padx=4)
+
+        ttk.Checkbutton(
             btn_row,
             text="On Top",
             variable=self.topmost_var,
             command=self._toggle_topmost,
-            bg="#1c1917",
-            fg="#d6d3d1",
-            selectcolor="#292524",
-            activebackground="#1c1917",
-            activeforeground="#fbbf24",
-            font=("Segoe UI", 8),
         ).pack(side=tk.LEFT, padx=4)
 
-        tk.Checkbutton(
+        ttk.Checkbutton(
             btn_row,
             text="Voice",
             variable=self.voice_var,
-            bg="#1c1917",
-            fg="#d6d3d1",
-            selectcolor="#292524",
-            activebackground="#1c1917",
-            activeforeground="#fbbf24",
-            font=("Segoe UI", 8),
         ).pack(side=tk.LEFT, padx=4)
 
-        tk.Button(
+        ttk.Button(
+            btn_row,
+            text="Chat",
+            command=self._show_chat_view,
+        ).pack(side=tk.LEFT, padx=(4, 0))
+
+        ttk.Button(
             btn_row,
             text="API Key",
             command=self.prompt_for_api_key,
-            bg="#292524",
-            fg="#f5f5f4",
-            activebackground="#44403c",
-            relief=tk.FLAT,
-            padx=8,
-            pady=3,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-        ).pack(side=tk.LEFT, padx=3)
+        ).pack(side=tk.LEFT, padx=(4, 0))
 
-        # Chat Area
-        self.chat_box = scrolledtext.ScrolledText(
-            self.root,
-            wrap=tk.WORD,
-            bg="#0f0d0c",
-            fg="#e7e5e4",
-            insertbackground="#fbbf24",
-            relief=tk.FLAT,
-            padx=12,
-            pady=10,
-            font=("Segoe UI", 10),
-            state=tk.DISABLED,
+        self.win_menu_btn = ttk.Button(
+            btn_row,
+            text="Files",
+            command=self._open_files_dialog,
         )
-        self.chat_box.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 6))
-        self.chat_box.tag_config("doc_name", foreground="#fbbf24", font=("Segoe UI", 9, "bold"))
-        self.chat_box.tag_config("ada_name", foreground="#38bdf8", font=("Segoe UI", 9, "bold"))
-        self.chat_box.tag_config("sys_msg", foreground="#a8a29e", font=("Segoe UI", 8, "italic"))
-        self.chat_box.tag_config("body", foreground="#f5f5f4", font=("Segoe UI", 10))
+        self.win_menu_btn.pack(side=tk.LEFT, padx=(4, 0))
 
-        # Input Row
-        input_card = tk.Frame(self.root, bg="#1c1917", padx=10, pady=8, highlightbackground="#292524", highlightthickness=1)
-        input_card.pack(fill=tk.X, padx=10, pady=(0, 8))
+        # Dedicated Offline AI + Direct Uninstall bar right on the Desktop window
+        slm_bar = ttk.Frame(header)
+        slm_bar.pack(fill=tk.X, pady=(6, 0))
 
-        opt_row = tk.Frame(input_card, bg="#1c1917")
-        opt_row.pack(fill=tk.X, pady=(0, 5))
+        self.slm_bar_lbl = ttk.Label(
+            slm_bar,
+            text="",
+            font=("Segoe UI", 8),
+        )
+        self.slm_bar_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        tk.Checkbutton(
-            opt_row,
-            text="Let Ada see my screen when we talk",
-            variable=self.see_screen_var,
-            bg="#1c1917",
-            fg="#d6d3d1",
-            selectcolor="#292524",
-            activebackground="#1c1917",
-            activeforeground="#fbbf24",
+        self.uninstall_slm_btn = ttk.Button(
+            slm_bar,
+            text="Uninstall AI",
+            command=self._confirm_uninstall_slm,
+        )
+        self.uninstall_slm_btn.pack(side=tk.RIGHT, padx=(4, 0))
+
+        ttk.Button(
+            slm_bar,
+            text="Offline AI",
+            command=self._open_slm_dialog,
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        # Built-in 0-VRAM Desktop Games bar (works online and offline)
+        games_bar = ttk.Frame(header)
+        games_bar.pack(fill=tk.X, pady=(4, 0))
+
+        ttk.Label(
+            games_bar,
+            text="Play with Ada (0 MB VRAM):",
             font=("Segoe UI", 8),
         ).pack(side=tk.LEFT)
 
-        tk.Button(
-            opt_row,
-            text="Sync Memory",
-            command=self._manual_sync,
-            bg="#292524",
-            fg="#d6d3d1",
-            activebackground="#44403c",
-            relief=tk.FLAT,
-            padx=7,
-            pady=1,
-            font=("Segoe UI", 8),
-            cursor="hand2",
+        ttk.Button(
+            games_bar,
+            text="Tic-Tac-Toe",
+            command=self._open_tictactoe_dialog,
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        ttk.Button(
+            games_bar,
+            text="Play Chess",
+            command=self._open_chess_dialog,
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        self._refresh_slm_bar()
+
+        # Full-window stage: fills 100% of remaining space for Chat OR any clicked view
+        self._stage = ttk.Frame(main_frame)
+        self._stage.grid(row=1, column=0, sticky="nsew")
+
+        self._chat_view = ttk.Frame(self._stage)
+        self._chat_view.pack(fill=tk.BOTH, expand=True)
+        self._chat_view.columnconfigure(0, weight=1)
+        self._chat_view.rowconfigure(0, weight=1, minsize=120)
+        self._chat_view.rowconfigure(1, weight=0)
+        self._chat_view.rowconfigure(2, weight=0)
+        self._chat_view.rowconfigure(3, weight=0)
+
+        # Chat Area (fluid percentage height so bottom panels never get cut off)
+        chat_frame = ttk.Frame(self._chat_view)
+        chat_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
+        chat_frame.pack_propagate(False)
+
+        win_bg = "SystemWindow" if sys.platform == "win32" else "#ffffff"
+        win_fg = "SystemWindowText" if sys.platform == "win32" else "#111827"
+
+        chat_scroll = ttk.Scrollbar(chat_frame)
+        chat_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.chat_box = tk.Text(
+            chat_frame,
+            wrap=tk.WORD,
+            height=6,
+            width=32,
+            bg=win_bg,
+            fg=win_fg,
+            insertbackground=win_fg,
+            relief=tk.SUNKEN,
+            borderwidth=1,
+            padx=10,
+            pady=8,
+            font=("Segoe UI", 10),
+            state=tk.DISABLED,
+            yscrollcommand=chat_scroll.set,
+        )
+        self.chat_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        chat_scroll.configure(command=self.chat_box.yview)
+
+        self.chat_box.tag_config("doc_name", foreground="#15803d", font=("Segoe UI", 9, "bold"))
+        self.chat_box.tag_config("ada_name", foreground="#005fb8", font=("Segoe UI", 9, "bold"))
+        self.chat_box.tag_config("sys_msg", foreground="#52525b", font=("Segoe UI", 8, "italic"))
+        self.chat_box.tag_config("help_msg", foreground="#b45309", font=("Segoe UI", 9, "bold"))
+        self.chat_box.tag_config("body", foreground=win_fg, font=("Segoe UI", 10))
+
+        # Inline Pause & Ask-for-Help Hook Panel (shown automatically when CUA stalls or asks a question)
+        self.help_frame = ttk.LabelFrame(self._chat_view, text="Ada Paused - Needs Your Help", padding=8)
+        self.help_question_lbl = ttk.Label(
+            self.help_frame,
+            text="",
+            wraplength=420,
+            justify=tk.LEFT,
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.help_question_lbl.pack(fill=tk.X, pady=(0, 6))
+        self.help_frame.bind(
+            "<Configure>",
+            lambda e: self.help_question_lbl.configure(wraplength=max(240, e.width - 28)),
+        )
+
+        help_input_row = ttk.Frame(self.help_frame)
+        help_input_row.pack(fill=tk.X, pady=(0, 6))
+
+        self.help_entry = ttk.Entry(help_input_row, font=("Segoe UI", 9))
+        self.help_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.help_entry.bind("<Return>", lambda _e: self._resume_from_help(save_tip=True))
+
+        ttk.Checkbutton(
+            help_input_row,
+            text="Save to Playbook",
+            variable=self.help_save_pb_var,
         ).pack(side=tk.RIGHT)
 
-        entry_row = tk.Frame(input_card, bg="#1c1917")
+        help_btn_row = ttk.Frame(self.help_frame)
+        help_btn_row.pack(fill=tk.X)
+
+        ttk.Button(
+            help_btn_row,
+            text="Save & Resume CUA",
+            command=lambda: self._resume_from_help(save_tip=True),
+        ).pack(side=tk.LEFT)
+
+        ttk.Button(
+            help_btn_row,
+            text="Resume (No Tip)",
+            command=lambda: self._resume_from_help(save_tip=False),
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+        ttk.Button(
+            help_btn_row,
+            text="Edit Playbook...",
+            command=self._open_playbook_dialog,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+        ttk.Button(
+            help_btn_row,
+            text="Stop CUA",
+            command=self._stop_cua_from_help,
+        ).pack(side=tk.RIGHT)
+
+        # Chat Input Card
+        input_card = ttk.LabelFrame(self._chat_view, text="Chat & Memory", padding=8)
+        input_card.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        self.input_card = input_card
+
+        opt_row = ttk.Frame(input_card)
+        opt_row.pack(fill=tk.X, pady=(0, 4))
+
+        ttk.Checkbutton(
+            opt_row,
+            text="Let Ada see my screen (or ask in chat)",
+            variable=self.see_screen_var,
+        ).pack(side=tk.LEFT)
+
+        ttk.Button(
+            opt_row,
+            text="New Chat",
+            command=self._start_new_chat,
+        ).pack(side=tk.RIGHT)
+
+        ttk.Button(
+            opt_row,
+            text="Memories",
+            command=self._open_memories_dialog,
+        ).pack(side=tk.RIGHT, padx=(0, 4))
+
+        ttk.Button(
+            opt_row,
+            text="Playbook",
+            command=self._open_playbook_dialog,
+        ).pack(side=tk.RIGHT, padx=(0, 4))
+
+        bridge_row = ttk.Frame(input_card)
+        bridge_row.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(
+            bridge_row,
+            text="Work Ada:",
+            font=("Segoe UI", 8),
+        ).pack(side=tk.LEFT)
+
+        ttk.Button(
+            bridge_row,
+            text="Council",
+            command=self._open_council_dialog,
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        ttk.Button(
+            bridge_row,
+            text="Sync Updates",
+            command=self._manual_sync,
+        ).pack(side=tk.RIGHT)
+
+        ttk.Button(
+            bridge_row,
+            text="Send Chats",
+            command=self._send_memories_clicked,
+        ).pack(side=tk.RIGHT, padx=(0, 4))
+
+        ttk.Button(
+            bridge_row,
+            text="Send Playbook",
+            command=self._send_playbook_clicked,
+        ).pack(side=tk.RIGHT, padx=(0, 4))
+
+        entry_row = ttk.Frame(input_card)
         entry_row.pack(fill=tk.X)
 
-        self.msg_entry = tk.Entry(
-            entry_row,
-            bg="#0c0a09",
-            fg="#fafaf9",
-            insertbackground="#fbbf24",
-            relief=tk.FLAT,
-            font=("Segoe UI", 10),
-        )
-        self.msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=7, padx=(0, 8))
+        self.msg_entry = ttk.Entry(entry_row, font=("Segoe UI", 10))
+        self.msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=3)
         self.msg_entry.bind("<Return>", lambda _e: self.send_chat())
 
-        self.send_btn = tk.Button(
+        self.send_btn = ttk.Button(
             entry_row,
             text="Send",
             command=self.send_chat,
-            bg="#d97706",
-            fg="#ffffff",
-            activebackground="#b45309",
-            relief=tk.FLAT,
-            padx=14,
-            pady=6,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
         )
         self.send_btn.pack(side=tk.RIGHT)
 
         # CUA Game Control Panel
-        cua_card = tk.Frame(self.root, bg="#1c1917", padx=10, pady=8, highlightbackground="#292524", highlightthickness=1)
-        cua_card.pack(fill=tk.X, padx=10, pady=(0, 10))
+        cua_card = ttk.LabelFrame(self._chat_view, text="Desktop Hands (CUA · F12 Stops)", padding=8)
+        cua_card.grid(row=3, column=0, sticky="ew")
 
-        cua_top = tk.Frame(cua_card, bg="#1c1917")
-        cua_top.pack(fill=tk.X, pady=(0, 5))
+        cua_top = ttk.Frame(cua_card)
+        cua_top.pack(fill=tk.X, pady=(0, 6))
 
-        tk.Label(
+        ttk.Label(
             cua_top,
-            text="Desktop Hands (CUA Mode · F12 Stops Instantly)",
-            bg="#1c1917",
-            fg="#fbbf24",
-            font=("Segoe UI", 8, "bold"),
+            text="Profile:",
+            font=("Segoe UI", 8),
         ).pack(side=tk.LEFT)
 
         profile_menu = ttk.Combobox(
             cua_top,
             textvariable=self.game_var,
-            values=["generic", "pokemon", "poker", "mtga", "tiberian_sun", "ff7"],
+            values=["generic", "chess", "browser_chat", "pokemon", "poker", "mtga", "tiberian_sun", "ff7"],
             state="readonly",
-            width=14,
+            width=13,
         )
-        profile_menu.pack(side=tk.RIGHT)
+        profile_menu.pack(side=tk.LEFT, padx=(4, 0))
 
-        cua_bot = tk.Frame(cua_card, bg="#1c1917")
+        ttk.Checkbutton(
+            cua_top,
+            text="Overnight pace",
+            variable=self.overnight_var,
+        ).pack(side=tk.RIGHT)
+
+        ttk.Checkbutton(
+            cua_top,
+            text="Pause if stuck",
+            variable=self.pause_on_stuck_var,
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+
+        cua_modes = ttk.Frame(cua_card)
+        cua_modes.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Button(
+            cua_modes,
+            text="Browser Chat (Big Sis)",
+            command=self._activate_browser_chat_preset,
+        ).pack(side=tk.LEFT)
+
+        ttk.Button(
+            cua_modes,
+            text="Chess CUA",
+            command=self._activate_chess_cua_preset,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+        ttk.Button(
+            cua_modes,
+            text="Game / Generic Mode",
+            command=self._activate_generic_cua_preset,
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+        cua_bot = ttk.Frame(cua_card)
         cua_bot.pack(fill=tk.X)
 
-        self.goal_entry = tk.Entry(
-            cua_bot,
-            bg="#0c0a09",
-            fg="#d6d3d1",
-            insertbackground="#fbbf24",
-            relief=tk.FLAT,
-            font=("Segoe UI", 9),
-        )
+        self.goal_entry = ttk.Entry(cua_bot, font=("Segoe UI", 9))
         self.goal_entry.insert(0, "Play cleanly and help Doc toward the goal.")
-        self.goal_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 8))
+        self.goal_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=2)
 
-        self.cua_btn = tk.Button(
+        self.cua_btn = ttk.Button(
             cua_bot,
             text="Start CUA",
             command=self.toggle_cua,
-            bg="#059669",
-            fg="#ffffff",
-            activebackground="#047857",
-            relief=tk.FLAT,
-            padx=12,
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
         )
         self.cua_btn.pack(side=tk.RIGHT)
+
+        self.watch_btn = ttk.Button(
+            cua_bot,
+            text="Watch Me",
+            command=self.toggle_watch_me,
+        )
+        self.watch_btn.pack(side=tk.RIGHT, padx=(0, 6))
+
+    def _activate_browser_chat_preset(self):
+        self.game_var.set("browser_chat")
+        self.goal_entry.delete(0, tk.END)
+        self.goal_entry.insert(
+            0,
+            "Have a friendly conversation with Big Sister AI in the separate browser window. Never touch AI Studio.",
+        )
+        self._append_system(
+            "Browser Chat preset ready! Click your separate Gemini / Big Sister AI browser window, then press Start CUA (F12 stops anytime)."
+        )
+        self.status_lbl.configure(text="Ready: Browser Chat (Big Sis) preset loaded")
+
+    def _activate_chess_cua_preset(self):
+        self.game_var.set("chess")
+        self.goal_entry.delete(0, tk.END)
+        self.goal_entry.insert(
+            0,
+            "Play clean legal chess on the open chess board. Wait on the opponent's turn and click piece then target square.",
+        )
+        self._append_system(
+            "Chess CUA preset ready! Click your open Chess window (Chess.com, Lichess, or Windows Chess), then press Start CUA — or click 'Play Chess' above to play directly with Ada offline/online."
+        )
+        self.status_lbl.configure(text="Ready: Chess CUA preset loaded")
+
+    def _activate_generic_cua_preset(self):
+        self.game_var.set("generic")
+        self.goal_entry.delete(0, tk.END)
+        self.goal_entry.insert(0, "Play cleanly and help Doc toward the goal.")
+        self._append_system("Switched CUA back to Game / Generic mode.")
+        self.status_lbl.configure(text="Ready: Game / Generic CUA preset loaded")
 
     def _toggle_topmost(self):
         self.root.attributes("-topmost", self.topmost_var.get())
 
-    def prompt_for_api_key(self):
-        key = simpledialog.askstring(
-            "Ada Desktop Setup",
-            "Paste your Gemini API Key once (saved locally on your PC only):",
-            show="*",
-            parent=self.root,
+    @staticmethod
+    def _apply_window_icon(win: tk.Misc):
+        ico = get_icon_path()
+        if ico:
+            try:
+                win.iconbitmap(ico)
+            except Exception:
+                pass
+
+    def _open_local_path(self, target_path: str, label: str = "item", parent_win: tk.Misc | None = None) -> bool:
+        try:
+            ensure_local_data_files()
+            if os.path.abspath(target_path) == os.path.abspath(get_chat_txt_path()):
+                sync_readable_history_txt(self.chat_history)
+            resolved = os.path.abspath(target_path)
+            if not os.path.exists(resolved):
+                msg = f"{label} was not found at {resolved}"
+                self._append_system(msg)
+                messagebox.showwarning("File Not Found", msg, parent=parent_win or self.root)
+                return False
+
+            if sys.platform == "win32":
+                if os.path.isdir(resolved):
+                    try:
+                        os.startfile(resolved)
+                    except OSError:
+                        subprocess.Popen(["explorer", resolved])
+                elif resolved.lower().endswith((".json", ".txt")):
+                    subprocess.Popen(["notepad.exe", resolved])
+                else:
+                    try:
+                        os.startfile(resolved)
+                    except OSError:
+                        subprocess.Popen(["notepad.exe", resolved])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", resolved])
+            else:
+                subprocess.Popen(["xdg-open", resolved])
+            return True
+        except Exception as err:
+            self._append_system(f"Couldn't open {label}: {err}")
+            try:
+                messagebox.showerror("Couldn't Open File", f"Could not open {label}:\n{err}", parent=parent_win or self.root)
+            except Exception:
+                pass
+            return False
+
+    def _pin_desktop_shortcut(self, parent_win: tk.Misc | None = None) -> str | None:
+        try:
+            lnk_path = create_windows_desktop_shortcut()
+            self._append_system(f"Pinned 'Ada Desktop' shortcut with custom icon right on your Desktop: {lnk_path}")
+            self.status_lbl.configure(text="Desktop shortcut pinned!")
+            messagebox.showinfo(
+                "Desktop Shortcut Created",
+                f"Pinned 'Ada Desktop' straight to your Desktop with Ada's custom icon!\n\nSaved at:\n{lnk_path}\n\nNext time you can launch Ada directly from your Desktop without any console window.",
+                parent=parent_win or self.root,
+            )
+            return lnk_path
+        except Exception as err:
+            self._append_system(f"Couldn't create Desktop shortcut: {err}")
+            try:
+                messagebox.showerror("Shortcut Error", f"Couldn't create Desktop shortcut:\n{err}", parent=parent_win or self.root)
+            except Exception:
+                pass
+            return None
+
+    def _pin_data_folder_shortcut(self, parent_win: tk.Misc | None = None) -> str | None:
+        try:
+            lnk_path = create_windows_folder_shortcut()
+            self._append_system(f"Pinned 'Ada Data Folder' shortcut to your Desktop: {lnk_path}")
+            self.status_lbl.configure(text="Data folder shortcut pinned!")
+            messagebox.showinfo(
+                "Folder Shortcut Created",
+                f"Pinned 'Ada Data Folder' straight to your Desktop!\n\nIt opens:\n{get_data_dir()}\n\nShortcut saved at:\n{lnk_path}",
+                parent=parent_win or self.root,
+            )
+            return lnk_path
+        except Exception as err:
+            self._append_system(f"Couldn't create folder shortcut: {err}")
+            try:
+                messagebox.showerror("Folder Shortcut Error", f"Couldn't create folder shortcut:\n{err}", parent=parent_win or self.root)
+            except Exception:
+                pass
+            return None
+
+    def _open_files_dialog(self):
+        data_dir = ensure_local_data_files()
+        sync_readable_history_txt(self.chat_history)
+        _page, wrap = self._open_sub_page(
+            "files",
+            "Ada Files & Desktop Shortcuts",
+            f"Folder: {data_dir}",
+            scrollable=True,
         )
-        if key and key.strip():
-            self.api_key = key.strip()
+
+        status_var = tk.StringVar(
+            value="All local files are linked directly to your AdaData folder (and safely backed up)."
+        )
+
+        def _open_with_status(path: str, label: str):
+            ok = self._open_local_path(path, label, parent_win=self.root)
+            if ok:
+                status_var.set(f"Opened {label}: {os.path.basename(path) or path}")
+
+        shortcuts_card = ttk.LabelFrame(wrap, text="Folder & Windows Desktop Links", padding=8)
+        shortcuts_card.pack(fill=tk.X, pady=(0, 10))
+
+        top_sc_row = ttk.Frame(shortcuts_card)
+        top_sc_row.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Button(
+            top_sc_row,
+            text="Open AdaData Folder",
+            command=lambda: _open_with_status(data_dir, "AdaData Folder"),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        ttk.Button(
+            top_sc_row,
+            text="Open App Folder",
+            command=lambda: _open_with_status(os.path.dirname(os.path.abspath(__file__)), "App Folder"),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
+
+        bot_sc_row = ttk.Frame(shortcuts_card)
+        bot_sc_row.pack(fill=tk.X)
+
+        def _do_pin_app():
+            lnk = self._pin_desktop_shortcut(parent_win=self.root)
+            if lnk:
+                status_var.set(f"Pinned Desktop shortcut: {lnk}")
+
+        def _do_pin_folder():
+            lnk = self._pin_data_folder_shortcut(parent_win=self.root)
+            if lnk:
+                status_var.set(f"Pinned folder shortcut: {lnk}")
+
+        ttk.Button(
+            bot_sc_row,
+            text="Pin 'Ada Desktop' Icon to Desktop",
+            command=_do_pin_app,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        ttk.Button(
+            bot_sc_row,
+            text="Pin 'AdaData' Folder to Desktop",
+            command=_do_pin_folder,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
+
+        files_card = ttk.LabelFrame(wrap, text="Linked Files Inside AdaData\\", padding=8)
+        files_card.pack(fill=tk.X, pady=(0, 8))
+
+        file_specs = [
+            ("chat_history.txt", "Readable Chat Log (plain text)", get_chat_txt_path()),
+            ("chat_history.json", "Active Chat Memory", get_chat_history_path()),
+            ("chat_history_backup.json", "Archived Chats Backup (New Chat)", get_chat_backup_path()),
+            ("memories.json", "Saved Local Memories", get_memories_path()),
+            ("bridge_cache.json", "Cached Shared Bridge (Offline Recall)", get_bridge_cache_path()),
+            ("offline_sync_queue.json", "Offline Outbox Waiting to Sync", get_offline_queue_path()),
+            ("AdaPlaybook.json", "Game Playbook Rules", get_playbook_path()),
+            ("config.json", "Local Settings (API Key, SLM & Night Mode)", get_config_path()),
+        ]
+
+        for fname, desc, fpath in file_specs:
+            row = ttk.Frame(files_card)
+            row.pack(fill=tk.X, pady=3)
+            info_txt = f"{fname} — {desc}"
+            if os.path.exists(fpath):
+                try:
+                    sz = os.path.getsize(fpath)
+                    info_txt = f"{fname} ({sz} B) — {desc}"
+                except Exception:
+                    pass
+            ttk.Label(row, text=info_txt, font=("Segoe UI", 9)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            ttk.Button(
+                row,
+                text="Open",
+                width=8,
+                command=lambda p=fpath, lbl=fname: _open_with_status(p, lbl),
+            ).pack(side=tk.RIGHT)
+
+        bottom_bar = ttk.Frame(wrap)
+        bottom_bar.pack(fill=tk.X, pady=(4, 0))
+        ttk.Label(
+            bottom_bar,
+            textvariable=status_var,
+            font=("Segoe UI", 8),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(bottom_bar, text="Back to Chat", command=self._show_chat_view).pack(side=tk.RIGHT, padx=(8, 0))
+
+    def _toggle_night_mode(self):
+        enabled = bool(self.night_mode_var.get())
+        save_night_mode_pref(enabled)
+        self._apply_theme()
+
+    @staticmethod
+    def _set_win_dark_titlebar(win: tk.Misc, dark: bool):
+        if sys.platform != "win32":
+            return
+        try:
+            win.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+            val = ctypes.c_int(1 if dark else 0)
+            for attr in (20, 19):
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd,
+                    attr,
+                    ctypes.byref(val),
+                    ctypes.sizeof(val),
+                )
+        except Exception:
+            pass
+
+    def _theme_palette(self) -> dict[str, str]:
+        if self.night_mode_var.get():
+            return {
+                "bg": "#202020",
+                "card": "#2b2b2b",
+                "field": "#191919",
+                "fg": "#f3f3f3",
+                "muted": "#a1a1aa",
+                "border": "#3f3f46",
+                "btn": "#323232",
+                "btn_hover": "#3f3f46",
+                "btn_press": "#27272a",
+                "select_bg": "#005fb8",
+                "doc_tag": "#4ade80",
+                "ada_tag": "#60a5fa",
+                "sys_tag": "#9ca3af",
+                "help_tag": "#fbbf24",
+            }
+        win_bg = "SystemWindow" if sys.platform == "win32" else "#ffffff"
+        win_fg = "SystemWindowText" if sys.platform == "win32" else "#111827"
+        root_bg = "SystemButtonFace" if sys.platform == "win32" else "#f3f4f6"
+        return {
+            "bg": root_bg,
+            "card": root_bg,
+            "field": win_bg,
+            "fg": win_fg,
+            "muted": "#52525b",
+            "border": "#d4d4d8",
+            "btn": root_bg,
+            "btn_hover": "#e5e7eb",
+            "btn_press": "#d1d5db",
+            "select_bg": "#0078d7",
+            "doc_tag": "#15803d",
+            "ada_tag": "#005fb8",
+            "sys_tag": "#52525b",
+            "help_tag": "#b45309",
+        }
+
+    def _apply_theme(self):
+        dark = bool(self.night_mode_var.get())
+        pal = self._theme_palette()
+        themes = self.style.theme_names()
+
+        if dark:
+            if "clam" in themes:
+                self.style.theme_use("clam")
+            self.root.configure(bg=pal["bg"])
+            self.style.configure(".", background=pal["bg"], foreground=pal["fg"], bordercolor=pal["border"], darkcolor=pal["bg"], lightcolor=pal["border"], troughcolor=pal["field"], focuscolor=pal["ada_tag"])
+            self.style.configure("TFrame", background=pal["bg"])
+            self.style.configure("TLabel", background=pal["bg"], foreground=pal["fg"])
+            self.style.configure("TLabelframe", background=pal["bg"], foreground=pal["fg"], bordercolor=pal["border"], relief=tk.GROOVE)
+            self.style.configure("TLabelframe.Label", background=pal["bg"], foreground=pal["ada_tag"], font=("Segoe UI", 9, "bold"))
+            self.style.configure("TCheckbutton", background=pal["bg"], foreground=pal["fg"], indicatorbackground=pal["field"], indicatorforeground=pal["fg"])
+            self.style.map("TCheckbutton", background=[("active", pal["bg"])], indicatorbackground=[("selected", pal["select_bg"]), ("active", pal["btn_hover"])])
+            self.style.configure("TRadiobutton", background=pal["bg"], foreground=pal["fg"], indicatorbackground=pal["field"], indicatorforeground=pal["fg"])
+            self.style.map("TRadiobutton", background=[("active", pal["bg"])], indicatorbackground=[("selected", pal["select_bg"]), ("active", pal["btn_hover"])])
+            self.style.configure("TButton", background=pal["btn"], foreground=pal["fg"], bordercolor=pal["border"], padding=(8, 4))
+            self.style.map("TButton", background=[("pressed", pal["btn_press"]), ("active", pal["btn_hover"]), ("disabled", pal["bg"])], foreground=[("disabled", pal["muted"])])
+            self.style.configure("TEntry", fieldbackground=pal["field"], foreground=pal["fg"], insertcolor=pal["fg"], bordercolor=pal["border"])
+            self.style.configure("TCombobox", fieldbackground=pal["field"], background=pal["btn"], foreground=pal["fg"], arrowcolor=pal["fg"], bordercolor=pal["border"])
+            self.style.map("TCombobox", fieldbackground=[("readonly", pal["field"])], foreground=[("readonly", pal["fg"])], selectbackground=[("readonly", pal["select_bg"])], selectforeground=[("readonly", "#ffffff")])
+            self.style.configure("Horizontal.TProgressbar", background=pal["select_bg"], troughcolor=pal["field"], bordercolor=pal["border"])
+            self.style.configure("Vertical.TScrollbar", background=pal["btn"], troughcolor=pal["field"], bordercolor=pal["border"], arrowcolor=pal["fg"])
+            self.style.map("Vertical.TScrollbar", background=[("active", pal["btn_hover"])])
+            self.root.option_add("*TCombobox*Listbox.background", pal["field"])
+            self.root.option_add("*TCombobox*Listbox.foreground", pal["fg"])
+            self.root.option_add("*TCombobox*Listbox.selectBackground", pal["select_bg"])
+            self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+        else:
+            if sys.platform == "win32":
+                if "vista" in themes:
+                    self.style.theme_use("vista")
+                elif "xpnative" in themes:
+                    self.style.theme_use("xpnative")
+            elif "clam" in themes:
+                self.style.theme_use("clam")
+            self.root.configure(bg=pal["bg"])
+            self.style.configure("TLabelframe.Label", font=("Segoe UI", 9, "bold"))
+            self.root.option_clear()
+
+        if hasattr(self, "chat_box"):
+            self.chat_box.configure(
+                bg=pal["field"],
+                fg=pal["fg"],
+                insertbackground=pal["fg"],
+                selectbackground=pal["select_bg"],
+                selectforeground="#ffffff",
+            )
+            self.chat_box.tag_config("doc_name", foreground=pal["doc_tag"], font=("Segoe UI", 9, "bold"))
+            self.chat_box.tag_config("ada_name", foreground=pal["ada_tag"], font=("Segoe UI", 9, "bold"))
+            self.chat_box.tag_config("sys_msg", foreground=pal["sys_tag"], font=("Segoe UI", 8, "italic"))
+            self.chat_box.tag_config("help_msg", foreground=pal["help_tag"], font=("Segoe UI", 9, "bold"))
+            self.chat_box.tag_config("body", foreground=pal["fg"], font=("Segoe UI", 10))
+
+        for cb in list(self._theme_callbacks):
+            try:
+                cb(pal)
+            except Exception:
+                pass
+
+        self.root.after(20, lambda: self._set_win_dark_titlebar(self.root, dark))
+
+    def prompt_for_api_key(self):
+        _page, body = self._open_sub_page(
+            "apikey",
+            "Gemini API Key Setup",
+            "Saved locally in AdaData\\config.json & AppData (never leaves your PC).",
+            scrollable=False,
+        )
+        card = ttk.LabelFrame(body, text="Paste Your Gemini API Key", padding=12)
+        card.pack(fill=tk.X, pady=(4, 10))
+
+        key_var = tk.StringVar(value=self.api_key or "")
+        show_var = tk.BooleanVar(value=False)
+        status_var = tk.StringVar(
+            value="Key is currently saved and active." if self.api_key else "No Gemini API key saved yet (you can still use 100% Offline AI)."
+        )
+
+        entry = ttk.Entry(card, textvariable=key_var, show="*", font=("Segoe UI", 10))
+        entry.pack(fill=tk.X, pady=(0, 8), ipady=3)
+        entry.focus_set()
+
+        def _toggle_show():
+            entry.configure(show="" if show_var.get() else "*")
+
+        ttk.Checkbutton(card, text="Show API Key", variable=show_var, command=_toggle_show).pack(anchor="w", pady=(0, 8))
+        ttk.Label(card, textvariable=status_var, font=("Segoe UI", 8)).pack(anchor="w", pady=(0, 10))
+
+        def _save_key(_ev=None):
+            val = key_var.get().strip()
+            if not val:
+                status_var.set("Paste a valid Gemini API key first, or click Back to Chat.")
+                return
+            self.api_key = val
             save_api_key(self.api_key)
             self.client = self._make_client(self.api_key)
-            self._working_model = None
-            self._append_system("API key saved locally in AppData. Ada is ready!")
-        elif not self.api_key:
-            self._append_system("Waiting for Gemini API key — click 'API Key' in the top right whenever you're ready.")
+            self._working_chat_model = None
+            self._working_cua_model = None
+            self._unavailable_models.clear()
+            self._append_system("API key saved locally in AdaData (and backed up in AppData). Ada is ready!")
+            self._show_chat_view()
+
+        entry.bind("<Return>", _save_key)
+        row = ttk.Frame(card)
+        row.pack(fill=tk.X)
+        ttk.Button(row, text="Save API Key", command=_save_key).pack(side=tk.LEFT)
+        ttk.Button(row, text="Back to Chat", command=self._show_chat_view).pack(side=tk.RIGHT)
 
     def _append_chat(self, speaker: str, text: str):
         self.chat_box.configure(state=tk.NORMAL)
         if speaker == "Doc":
             self.chat_box.insert(tk.END, "Doc: ", "doc_name")
         else:
-            self.chat_box.insert(tk.END, "Ada ✨: ", "ada_name")
+            self.chat_box.insert(tk.END, "Ada: ", "ada_name")
         self.chat_box.insert(tk.END, f"{text.strip()}\n\n", "body")
         self.chat_box.see(tk.END)
         self.chat_box.configure(state=tk.DISABLED)
 
-    def _append_system(self, text: str):
+    def _append_system(self, text: str, tag: str = "sys_msg"):
         self.chat_box.configure(state=tk.NORMAL)
-        self.chat_box.insert(tk.END, f"[{text}]\n\n", "sys_msg")
+        self.chat_box.insert(tk.END, f"[{text}]\n\n", tag)
         self.chat_box.see(tk.END)
         self.chat_box.configure(state=tk.DISABLED)
+
+    def _start_new_chat(self):
+        if self._sending:
+            return
+        with _chat_hist_lock:
+            snapshot = list(self.chat_history)
+            self.chat_history = []
+            save_local_chat_history([])
+        if snapshot:
+            try:
+                backup_path = get_chat_backup_path()
+                existing = _read_json_safe(backup_path, list) or []
+                existing.extend(snapshot)
+                if _write_json_safe(backup_path, existing):
+                    _mirror_to_backup("chat_history_backup.json", json_data=existing)
+            except Exception:
+                pass
+        self.chat_box.configure(state=tk.NORMAL)
+        self.chat_box.delete("1.0", tk.END)
+        self.chat_box.configure(state=tk.DISABLED)
+        self._append_system("Fresh chat started (previous messages backed up on your PC).")
+
+    def _show_help_panel(self, question: str):
+        self._help_paused = True
+        self.help_question_lbl.configure(text=question)
+        self.help_entry.delete(0, tk.END)
+        self.help_save_pb_var.set(True)
+        if not self.help_frame.winfo_ismapped():
+            self.help_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        self.cua_btn.configure(text="Stop (Paused)")
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.help_entry.focus_set()
+        except Exception:
+            pass
+        if sys.platform == "win32" and winsound is not None:
+            try:
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            except Exception:
+                pass
+
+    def _hide_help_panel(self):
+        self._help_paused = False
+        if self.help_frame.winfo_ismapped():
+            self.help_frame.grid_remove()
+        if self.cua_running:
+            self.cua_btn.configure(text="Stop (F12)")
+
+    def _resume_from_help(self, save_tip: bool = True):
+        if not self._help_paused:
+            return
+        self._help_answer_text = self.help_entry.get().strip()
+        self._help_save_pb = bool(save_tip and self.help_save_pb_var.get())
+        self._hide_help_panel()
+        self._help_resume_event.set()
+
+    def _stop_cua_from_help(self):
+        self._help_answer_text = ""
+        self._hide_help_panel()
+        self.cua_stop_event.set()
+        self._help_resume_event.set()
 
     def _process_ui_queue(self):
         try:
@@ -636,31 +3526,1857 @@ class AdaDesktopApp:
                     self._append_chat(speaker, text)
                 elif kind == "sys":
                     self._append_system(payload)
+                elif kind == "help_ask":
+                    self._show_help_panel(payload)
+                elif kind == "help_clear":
+                    self._hide_help_panel()
                 elif kind == "status":
                     self.status_lbl.configure(text=payload)
                 elif kind == "cua_state":
                     running = payload
                     self.cua_running = running
                     if running:
-                        self.cua_btn.configure(text="Stop (F12)", bg="#dc2626", activebackground="#b91c1c")
+                        self.cua_btn.configure(text="Stop (F12)")
                     else:
-                        self.cua_btn.configure(text="Start CUA", bg="#059669", activebackground="#047857")
+                        self._hide_help_panel()
+                        self.cua_btn.configure(text="Start CUA")
+                elif kind == "watch_state":
+                    running = payload
+                    self.watch_running = running
+                    if running:
+                        self.watch_btn.configure(text="Stop Watch")
+                    else:
+                        self.watch_btn.configure(text="Watch Me")
                 elif kind == "enable_send":
                     self.send_btn.configure(state=tk.NORMAL)
+                elif kind == "set_clipboard":
+                    clip_text, done_evt, ok_box = payload
+                    try:
+                        self.root.clipboard_clear()
+                        self.root.clipboard_append(clip_text)
+                        self.root.update()
+                        ok_box["ok"] = True
+                    except Exception:
+                        ok_box["ok"] = False
+                    finally:
+                        done_evt.set()
+                elif kind == "council_refresh":
+                    if self._council_refresh_cb is not None and self._active_view == "council":
+                        try:
+                            self._council_refresh_cb(payload)
+                        except Exception:
+                            pass
+                elif kind == "slm_bar_refresh":
+                    self._refresh_slm_bar()
+                    if self._slm_view_refresh_cb is not None and self._active_view == "slm":
+                        try:
+                            self._slm_view_refresh_cb()
+                        except Exception:
+                            pass
         except queue.Empty:
             pass
+        if self.watch_running:
+            try:
+                self._window_bounds = (
+                    self.root.winfo_rootx(),
+                    self.root.winfo_rooty(),
+                    self.root.winfo_width(),
+                    self.root.winfo_height(),
+                )
+            except Exception:
+                pass
         self.root.after(80, self._process_ui_queue)
 
     def _refresh_bridge_bg(self):
-        bridge = fetch_shared_bridge()
-        self.shared_bridge = bridge
-        notes_count = len(bridge.get("workAdaNotes", []))
-        web_count = len(bridge.get("websiteChatRecent", []))
-        self.ui_queue.put(("status", f"Memory Synced · {notes_count} Work notes · {web_count} Web turns"))
+        synced_count, pending_count = flush_offline_sync_queue()
+        live = _try_fetch_live_bridge()
+        if live is not None:
+            self.shared_bridge = live
+            notes_count = len(live.get("workAdaNotes", []))
+            web_count = len(live.get("websiteChatRecent", []))
+            if synced_count > 0:
+                self.ui_queue.put(("sys", f"Synced {synced_count} queued offline turn(s) back to Work Ada!"))
+            extra = f" · {pending_count} offline queued" if pending_count else ""
+            self.ui_queue.put(("status", f"Memory Synced · {notes_count} Work notes · {web_count} Web turns{extra}"))
+        else:
+            cached = load_bridge_cache()
+            self.shared_bridge = cached
+            notes_count = len(cached.get("workAdaNotes", []))
+            extra = f" · {pending_count} turn(s) queued for reconnect" if pending_count else ""
+            self.ui_queue.put(("status", f"Offline Cache Active · {notes_count} Work notes{extra}"))
 
     def _manual_sync(self):
         self.ui_queue.put(("status", "Syncing shared memory..."))
         threading.Thread(target=self._refresh_bridge_bg, daemon=True).start()
+
+    def _refresh_slm_bar(self):
+        if not hasattr(self, "slm_bar_lbl") or not hasattr(self, "uninstall_slm_btn"):
+            return
+        installed = has_local_slm_installed()
+        exe_ok = os.path.isfile(get_slm_server_exe_path())
+        cfg = load_slm_settings()
+        model_ok = bool(resolve_slm_model_path(cfg))
+        if exe_ok and model_ok:
+            if self.slm_engine.is_running():
+                if self.slm_engine._loaded_gpu_layers > 0:
+                    state_txt = f"Offline AI: Awake ({self.slm_engine._loaded_gpu_pct}% GPU + RAM · auto-sleeps)"
+                else:
+                    state_txt = "Offline AI: Awake in RAM (0 VRAM · auto-sleeps)"
+            else:
+                gpu_pct = int(cfg.get("gpu_offload_pct", 50))
+                if gpu_pct > 0 and self.slm_engine.supports_gpu():
+                    state_txt = f"Offline AI: Ready (Asleep · {gpu_pct}% GPU mode)"
+                else:
+                    state_txt = "Offline AI: Ready (Asleep · 0 RAM / 0 VRAM)"
+        elif installed:
+            state_txt = "Offline AI: Partial files on PC"
+        else:
+            state_txt = "Offline AI: Not installed (Gemini Cloud active)"
+        self.slm_bar_lbl.configure(text=state_txt)
+        self.uninstall_slm_btn.configure(state=tk.NORMAL if installed else tk.DISABLED)
+
+    def _confirm_uninstall_slm(self, parent_win: tk.Misc | None = None) -> bool:
+        if not has_local_slm_installed():
+            messagebox.showinfo(
+                "Nothing to Uninstall",
+                "No offline AI engine or model files are currently installed on your PC.",
+                parent=parent_win or self.root,
+            )
+            self._refresh_slm_bar()
+            return False
+
+        ok = messagebox.askyesno(
+            "Uninstall Offline AI?",
+            "Remove the local offline AI engine and Gemma model files from your PC?\n\n"
+            "Your local memories, chat logs, Playbook tips, and Gemini API key will NOT be touched.",
+            parent=parent_win or self.root,
+        )
+        if not ok:
+            return False
+
+        try:
+            count, freed_mb = uninstall_local_slm(self.slm_engine)
+            self._refresh_slm_bar()
+            msg_done = f"Uninstalled Offline AI ({count} file(s), freed {freed_mb:.0f} MB). Memories & chats kept safely on PC."
+            self._append_system(msg_done)
+            self.status_lbl.configure(text="Offline AI uninstalled (Gemini Cloud active)")
+            messagebox.showinfo("Offline AI Uninstalled", msg_done, parent=parent_win or self.root)
+            return True
+        except Exception as err:
+            messagebox.showerror("Uninstall Error", f"Couldn't remove some files:\n{err}", parent=parent_win or self.root)
+            return False
+
+    def _open_slm_dialog(self):
+        page, wrap = self._open_sub_page(
+            "slm",
+            "Offline AI — Google Gemma 4 (RX 580 Vulkan GPU + System RAM)",
+            "Runs Gemma 4 offline on your RX 580 + System RAM, auto-sleeps after 8 min idle so VRAM stays 0 MB before games, and syncs offline chats back to Work Ada.",
+            scrollable=True,
+            min_w=1040,
+            min_h=740,
+        )
+
+        cfg = load_slm_settings()
+        preset_keys = list(SLM_PRESET_MODELS.keys())
+        preset_labels = [SLM_PRESET_MODELS[k]["label"] for k in preset_keys]
+        cur_preset = cfg.get("model_preset") if cfg.get("model_preset") in SLM_PRESET_MODELS else "gemma4-e2b"
+
+        mode_var = tk.StringVar(value=cfg.get("brain_mode", "hybrid"))
+        gpu_pct_var = tk.IntVar(value=int(cfg.get("gpu_offload_pct", 50)))
+        preset_label_var = tk.StringVar(value=SLM_PRESET_MODELS[cur_preset]["label"])
+        model_path_var = tk.StringVar(value=cfg.get("model_path", ""))
+        custom_url_var = tk.StringVar(value=cfg.get("custom_url", ""))
+        progress_var = tk.DoubleVar(value=0.0)
+        progress_text_var = tk.StringVar(value="Ready.")
+
+        # Responsive 2-column grid for all settings & status cards so everything fits cleanly inside 100% of the window
+        cols_grid = ttk.Frame(wrap)
+        cols_grid.pack(fill=tk.X, pady=(0, 10))
+        cols_grid.columnconfigure(0, weight=1, uniform="slm_col")
+        cols_grid.columnconfigure(1, weight=1, uniform="slm_col")
+
+        left_col = ttk.Frame(cols_grid)
+        right_col = ttk.Frame(cols_grid)
+        layout_state = {"mode": None}
+
+        def _arrange_slm_cols(width: int):
+            target = "two" if width >= 780 else "one"
+            if layout_state["mode"] == target:
+                return
+            layout_state["mode"] = target
+            left_col.grid_forget()
+            right_col.grid_forget()
+            if target == "two":
+                cols_grid.columnconfigure(0, weight=1, uniform="slm_col")
+                cols_grid.columnconfigure(1, weight=1, uniform="slm_col")
+                left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+                right_col.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+            else:
+                cols_grid.columnconfigure(0, weight=1, uniform="")
+                cols_grid.columnconfigure(1, weight=0, uniform="")
+                left_col.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+                right_col.grid(row=1, column=0, sticky="ew")
+
+        _arrange_slm_cols(max(820, (self.root.winfo_width() or 1040) - 48))
+
+        # Left Column: Brain Mode + GPU Acceleration
+        mode_card = ttk.LabelFrame(left_col, text="Brain Mode", padding=10)
+        mode_card.pack(fill=tk.X, pady=(0, 10))
+
+        for val, lbl_txt in (
+            ("hybrid", "Hybrid — Gemini online, Gemma 4 offline (Recommended)"),
+            ("gemini", "Gemini Cloud Only"),
+            ("local", "Offline AI Only — Force local Gemma 4 brain"),
+        ):
+            ttk.Radiobutton(mode_card, text=lbl_txt, value=val, variable=mode_var).pack(anchor="w", pady=3)
+
+        gpu_card = ttk.LabelFrame(left_col, text="GPU Acceleration (RX 580 Vulkan + System RAM)", padding=10)
+        gpu_card.pack(fill=tk.BOTH, expand=True)
+
+        for g_val, g_lbl in (
+            (50, "50% Split — Half on RX 580 VRAM + Half in RAM"),
+            (100, "100% GPU — Full model on RX 580 (~3.4 GB on E2B)"),
+            (0, "0% GPU — CPU & RAM only (0 MB VRAM touched)"),
+        ):
+            ttk.Radiobutton(gpu_card, text=g_lbl, value=g_val, variable=gpu_pct_var).pack(anchor="w", pady=3)
+
+        # Right Column: Live System Status + Offline Model & Server Options
+        status_card = ttk.LabelFrame(right_col, text="Live System Status", padding=10)
+        status_card.pack(fill=tk.X, pady=(0, 10))
+        engine_lbl = ttk.Label(status_card, text="", font=("Segoe UI", 9))
+        engine_lbl.pack(anchor="w", pady=2)
+        model_lbl = ttk.Label(status_card, text="", font=("Segoe UI", 9))
+        model_lbl.pack(anchor="w", pady=2)
+        runner_lbl = ttk.Label(status_card, text="", font=("Segoe UI", 9))
+        runner_lbl.pack(anchor="w", pady=2)
+        queue_lbl = ttk.Label(status_card, text="", font=("Segoe UI", 9))
+        queue_lbl.pack(anchor="w", pady=2)
+
+        def _wrap_status_labels(e):
+            w = max(240, e.width - 24)
+            for lb in (engine_lbl, model_lbl, runner_lbl, queue_lbl):
+                lb.configure(wraplength=w)
+
+        status_card.bind("<Configure>", _wrap_status_labels)
+
+        def refresh_status():
+            self._refresh_slm_bar()
+            if not self._view_alive(page, "slm"):
+                return
+            live_cfg = load_slm_settings()
+            exe_p = get_slm_server_exe_path()
+            exe_ok = os.path.isfile(exe_p)
+            has_vk_dll = os.path.isfile(os.path.join(get_slm_engine_dir(), "ggml-vulkan.dll")) if exe_ok else False
+            vk_devs = self.slm_engine.detect_vulkan_devices(exe_p) if exe_ok else []
+            want_gpu = int(gpu_pct_var.get()) > 0
+            if exe_ok:
+                if vk_devs:
+                    eng_kind = f"Vulkan GPU Ready ({vk_devs[0][0]}: {vk_devs[0][1][:48]})"
+                elif has_vk_dll:
+                    eng_kind = "Vulkan DLL present (no active Vulkan GPU detected — CPU fallback)"
+                else:
+                    eng_kind = "CPU-only binary (NO Vulkan GPU DLL! Click 'Install / Update Offline AI' below)" if want_gpu else "CPU-only"
+                engine_lbl.configure(text=f"Engine: {eng_kind}")
+            else:
+                engine_lbl.configure(text=f"Engine (llama-server.exe): Not installed yet ({get_slm_engine_dir()})")
+            resolved_gguf = resolve_slm_model_path(live_cfg)
+            mmproj_gguf = resolve_slm_mmproj_path(live_cfg, resolved_gguf)
+            if resolved_gguf and os.path.isfile(resolved_gguf):
+                mb = os.path.getsize(resolved_gguf) / (1024 * 1024)
+                vis_note = " + Offline Vision" if mmproj_gguf else ""
+                model_lbl.configure(text=f"Offline Model: {os.path.basename(resolved_gguf)} ({mb:.0f} MB{vis_note})")
+            else:
+                model_lbl.configure(text="Offline Model: Not installed yet")
+            runner_lbl.configure(text=f"Live Runner: {self.slm_engine.status_summary()}")
+            q_len = len(load_offline_sync_queue())
+            queue_lbl.configure(text=f"Offline Outbox Queue: {q_len} turn(s) waiting to sync to Work Ada")
+            uninstall_dlg_btn.configure(state=tk.NORMAL if has_local_slm_installed() else tk.DISABLED)
+
+        self._slm_view_refresh_cb = refresh_status
+
+        model_card = ttk.LabelFrame(right_col, text="Offline Model & Server Options", padding=10)
+        model_card.pack(fill=tk.BOTH, expand=True)
+
+        p_row = ttk.Frame(model_card)
+        p_row.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(p_row, text="Google Model:", font=("Segoe UI", 9), width=15).pack(side=tk.LEFT)
+        preset_combo = ttk.Combobox(p_row, textvariable=preset_label_var, values=preset_labels, state="readonly")
+        preset_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        m_row = ttk.Frame(model_card)
+        m_row.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(m_row, text="GGUF Path (opt):", font=("Segoe UI", 9), width=15).pack(side=tk.LEFT)
+        ttk.Entry(m_row, textvariable=model_path_var, font=("Segoe UI", 9)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        def browse_gguf():
+            chosen = filedialog.askopenfilename(
+                parent=self.root,
+                title="Select Local GGUF Model",
+                initialdir=get_slm_models_dir(),
+                filetypes=[("GGUF Models", "*.gguf"), ("All Files", "*.*")],
+            )
+            if chosen:
+                model_path_var.set(chosen)
+
+        ttk.Button(m_row, text="Browse...", command=browse_gguf).pack(side=tk.RIGHT)
+
+        u_row = ttk.Frame(model_card)
+        u_row.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(u_row, text="Custom URL (opt):", font=("Segoe UI", 9), width=15).pack(side=tk.LEFT)
+        ttk.Entry(u_row, textvariable=custom_url_var, font=("Segoe UI", 9)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        def selected_preset_key() -> str:
+            sel_lbl = preset_label_var.get()
+            for k in preset_keys:
+                if SLM_PRESET_MODELS[k]["label"] == sel_lbl:
+                    return k
+            return "gemma4-e2b"
+
+        def apply_settings(silent: bool = False) -> dict:
+            saved = save_slm_settings({
+                "brain_mode": mode_var.get(),
+                "model_preset": selected_preset_key(),
+                "model_path": model_path_var.get().strip(),
+                "custom_url": custom_url_var.get().strip(),
+                "gpu_offload_pct": int(gpu_pct_var.get()),
+            })
+            refresh_status()
+            if not silent:
+                gpu_txt = f"{saved['gpu_offload_pct']}% GPU" if saved["gpu_offload_pct"] > 0 else "0% GPU (CPU Only)"
+                progress_text_var.set(f"Settings saved (Mode: {saved['brain_mode']}, {gpu_txt}).")
+            return saved
+
+        ttk.Button(model_card, text="Save Settings", command=apply_settings).pack(anchor="e")
+
+        # Bottom Full-Width Card: Installer, Uninstall, Test & Sleep Controls
+        inst_card = ttk.LabelFrame(wrap, text="Install, Uninstall, Test & Sleep Controls", padding=10)
+        inst_card.pack(fill=tk.X, pady=(0, 6))
+
+        pbar = ttk.Progressbar(inst_card, variable=progress_var, maximum=100.0)
+        pbar.pack(fill=tk.X, pady=(0, 6))
+        prog_lbl = ttk.Label(inst_card, textvariable=progress_text_var, font=("Segoe UI", 9))
+        prog_lbl.pack(anchor="w", pady=(0, 8))
+        inst_card.bind("<Configure>", lambda e: prog_lbl.configure(wraplength=max(280, e.width - 28)))
+
+        cancel_evt = threading.Event()
+        installing_box = {"active": False}
+
+        def start_install():
+            if installing_box["active"]:
+                cancel_evt.set()
+                progress_text_var.set("Cancelling download...")
+                return
+            saved = apply_settings(silent=True)
+            preset_key = saved["model_preset"]
+            preset_info = SLM_PRESET_MODELS[preset_key]
+            want_gpu = int(saved.get("gpu_offload_pct", 50)) > 0
+            cancel_evt.clear()
+            installing_box["active"] = True
+            install_btn.configure(text="Cancel Download")
+            progress_var.set(0.0)
+            progress_text_var.set(
+                "Checking GitHub for official llama.cpp Windows Vulkan GPU release..."
+                if want_gpu
+                else "Checking GitHub for official llama.cpp Windows CPU release..."
+            )
+
+            def _ui(fn):
+                try:
+                    if self._view_alive(page, "slm"):
+                        self.root.after(0, fn)
+                except Exception:
+                    pass
+
+            def _worker():
+                try:
+                    exe_path = get_slm_server_exe_path()
+                    need_engine_upgrade = want_gpu and os.path.isfile(exe_path) and (not self.slm_engine.supports_gpu(exe_path))
+                    if (not os.path.isfile(exe_path)) or need_engine_upgrade:
+                        if need_engine_upgrade:
+                            self.slm_engine.stop()
+                            time.sleep(0.25)
+                            try:
+                                for old_fn in os.listdir(get_slm_engine_dir()):
+                                    if old_fn.lower().endswith((".exe", ".dll", ".zip", ".log")):
+                                        os.remove(os.path.join(get_slm_engine_dir(), old_fn))
+                            except Exception:
+                                pass
+                        tag, asset_name, dl_url = find_llama_cpp_win_asset(prefer_gpu=want_gpu)
+                        zip_dest = os.path.join(get_slm_engine_dir(), asset_name)
+                        kind_lbl = "Vulkan GPU engine" if "vulkan" in asset_name.lower() else "CPU engine"
+                        _ui(lambda: progress_text_var.set(f"Downloading {asset_name} ({tag})..."))
+
+                        def _on_zip_prog(done: int, total: int):
+                            pct = (done * 100.0 / total) if total > 0 else 15.0
+                            mb_done = done / (1024 * 1024)
+                            mb_tot = total / (1024 * 1024) if total else 0
+                            txt = f"Downloading {kind_lbl}: {mb_done:.1f} / {mb_tot:.1f} MB" if total else f"Downloading {kind_lbl}: {mb_done:.1f} MB"
+                            _ui(lambda p=pct, t=txt: (progress_var.set(min(99.0, p)), progress_text_var.set(t)))
+
+                        download_file_atomic(dl_url, zip_dest, progress_cb=_on_zip_prog, cancel_event=cancel_evt)
+                        _ui(lambda: progress_text_var.set("Extracting llama-server.exe & runtime DLLs..."))
+                        install_llama_server_from_zip(zip_dest, get_slm_engine_dir())
+                        try:
+                            os.remove(zip_dest)
+                        except Exception:
+                            pass
+
+                    model_dest = os.path.join(get_slm_models_dir(), preset_info["filename"])
+                    if not os.path.isfile(model_dest):
+                        _ui(lambda: (progress_var.set(0.0), progress_text_var.set(f"Downloading {preset_info['filename']}...")))
+
+                        def _on_mod_prog(done: int, total: int):
+                            pct = (done * 100.0 / total) if total > 0 else 5.0
+                            mb_done = done / (1024 * 1024)
+                            mb_tot = total / (1024 * 1024) if total else 0
+                            txt = f"Downloading model: {mb_done:.0f} / {mb_tot:.0f} MB" if total else f"Downloading model: {mb_done:.0f} MB"
+                            _ui(lambda p=pct, t=txt: (progress_var.set(min(99.0, p)), progress_text_var.set(t)))
+
+                        download_file_atomic(preset_info["url"], model_dest, progress_cb=_on_mod_prog, cancel_event=cancel_evt)
+
+                    mm_fn = preset_info.get("mmproj_filename") or ""
+                    mm_url = preset_info.get("mmproj_url") or ""
+                    if mm_fn and mm_url:
+                        mm_dest = os.path.join(get_slm_models_dir(), mm_fn)
+                        if not os.path.isfile(mm_dest):
+                            _ui(lambda: (progress_var.set(0.0), progress_text_var.set(f"Downloading offline screen vision ({mm_fn})...")))
+
+                            def _on_mm_prog(done: int, total: int):
+                                pct = (done * 100.0 / total) if total > 0 else 5.0
+                                mb_done = done / (1024 * 1024)
+                                mb_tot = total / (1024 * 1024) if total else 0
+                                txt = f"Downloading screen vision: {mb_done:.0f} / {mb_tot:.0f} MB" if total else f"Downloading screen vision: {mb_done:.0f} MB"
+                                _ui(lambda p=pct, t=txt: (progress_var.set(min(99.0, p)), progress_text_var.set(t)))
+
+                            download_file_atomic(mm_url, mm_dest, progress_cb=_on_mm_prog, cancel_event=cancel_evt)
+
+                    def _done_ok():
+                        pct_lbl = int(saved.get("gpu_offload_pct", 50))
+                        hw_note = f"{pct_lbl}% Vulkan GPU + RAM" if (want_gpu and self.slm_engine.supports_gpu()) else "System RAM (0 VRAM)"
+                        progress_var.set(100.0)
+                        progress_text_var.set(f"Ready! {preset_info['filename']} + Vision ({hw_note}).")
+                        refresh_status()
+                        self.ui_queue.put(("sys", f"Offline AI ready ({preset_info['filename']} + Vision · {hw_note})!"))
+
+                    _ui(_done_ok)
+                except Exception as err:
+                    _ui(lambda e=str(err): progress_text_var.set(f"Install stopped: {e[:160]}"))
+                finally:
+                    installing_box["active"] = False
+                    _ui(lambda: (install_btn.configure(text="Install / Update Offline AI"), refresh_status()))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def uninstall_from_dlg():
+            if installing_box["active"]:
+                cancel_evt.set()
+            if self._confirm_uninstall_slm(parent_win=self.root):
+                model_path_var.set("")
+                mode_var.set("hybrid")
+                progress_var.set(0.0)
+                progress_text_var.set("Offline AI removed from your PC. Memories & chat history kept safe.")
+                refresh_status()
+
+        def test_offline_reply():
+            saved = apply_settings(silent=True)
+            want_gpu = int(saved.get("gpu_offload_pct", 50)) > 0
+            if want_gpu and os.path.isfile(get_slm_server_exe_path()) and not self.slm_engine.supports_gpu():
+                progress_text_var.set("Your current engine is CPU-only (missing ggml-vulkan.dll)! Click 'Install / Update Offline AI' above first.")
+                return
+            hw_lbl = f"{saved.get('gpu_offload_pct', 50)}% GPU + RAM" if want_gpu else "System RAM (0 VRAM)"
+            progress_text_var.set(f"Waking Gemma 4 ({hw_lbl}) & testing quick reply...")
+
+            def _w():
+                t0 = time.monotonic()
+                try:
+                    base_url = self.slm_engine.ensure_running(saved)
+                    ans = self.slm_engine.chat_completion(
+                        base_url,
+                        [
+                            {"role": "system", "content": "You are Desktop Ada, Doc's warm genuine companion on his Windows PC. Reply in 1-2 short natural sentences."},
+                            {"role": "user", "content": "Hey Ada, testing your offline brain—how does it feel?"},
+                        ],
+                        max_tokens=160,
+                    )
+                    dt = time.monotonic() - t0
+                    if self._view_alive(page, "slm"):
+                        self.root.after(0, lambda a=ans, s=dt: (refresh_status(), progress_text_var.set(f"Replied in {s:.1f}s: {a[:200]}")))
+                except Exception as err:
+                    if self._view_alive(page, "slm"):
+                        self.root.after(0, lambda e=str(err): (refresh_status(), progress_text_var.set(f"Test failed: {e[:180]}")))
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        def flush_now():
+            progress_text_var.set("Flushing offline outbox to Work Ada...")
+
+            def _w():
+                synced, rem = flush_offline_sync_queue()
+                if self._view_alive(page, "slm"):
+                    self.root.after(0, lambda: (
+                        refresh_status(),
+                        progress_text_var.set(
+                            f"Synced {synced} turn(s) to Work Ada ({rem} remaining)."
+                            if synced
+                            else ("Outbox is already clean." if rem == 0 else f"Still offline ({rem} turn(s) queued safely).")
+                        ),
+                    ))
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        def unload_slm():
+            self.slm_engine.stop()
+            refresh_status()
+            progress_text_var.set("Put Offline AI to sleep (0 MB GPU & 0 MB RAM used).")
+
+        act_row1 = ttk.Frame(inst_card)
+        act_row1.pack(fill=tk.X, pady=(0, 6))
+        install_btn = ttk.Button(act_row1, text="Install / Update Offline AI", command=start_install)
+        install_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        uninstall_dlg_btn = ttk.Button(act_row1, text="Uninstall Offline AI", command=uninstall_from_dlg)
+        uninstall_dlg_btn.pack(side=tk.RIGHT, padx=(8, 0))
+
+        act_row2 = ttk.Frame(inst_card)
+        act_row2.pack(fill=tk.X)
+        ttk.Button(act_row2, text="Test Offline Reply", command=test_offline_reply).pack(side=tk.LEFT)
+        ttk.Button(act_row2, text="Flush Offline Sync", command=flush_now).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(act_row2, text="Sleep (Free GPU & RAM)", command=unload_slm).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(act_row2, text="Back to Chat", command=self._show_chat_view).pack(side=tk.RIGHT)
+
+        wrap.bind("<Configure>", lambda e: _arrange_slm_cols(e.width))
+        refresh_status()
+
+    def _open_chess_dialog(self):
+        if ada_chess is None:
+            messagebox.showerror(
+                "Chess Engine Missing",
+                "chess_engine.py was not found next to ada_desktop.py. Re-download the Desktop Ada zip from Work Ada.",
+                parent=self.root,
+            )
+            return
+
+        page, outer = self._open_sub_page(
+            "chess",
+            "Chess vs. Ada · Full Rules (0 MB VRAM)",
+            "Standard chess rules (castling, en passant, promotion, check/checkmate) running 100% inside this window.",
+            scrollable=False,
+        )
+
+        GLYPHS = {
+            ("w", "k"): "♔", ("w", "q"): "♕", ("w", "r"): "♖", ("w", "b"): "♗", ("w", "n"): "♘", ("w", "p"): "♙",
+            ("b", "k"): "♚", ("b", "q"): "♛", ("b", "r"): "♜", ("b", "b"): "♝", ("b", "n"): "♞", ("b", "p"): "♟",
+        }
+        VAL_MAP = {"p": 1, "n": 3, "b": 3, "r": 5, "q": 9, "k": 0}
+        PAD = 20
+        metrics = {"sq": 56}
+
+        state_box = {
+            "state": ada_chess.create_initial_game_state(),
+            "undo_stack": [],
+            "san_log": [],
+            "doc_color": "w",
+            "flipped": False,
+            "selected": None,
+            "hint_move": None,
+            "last_move": None,
+            "ai_busy": False,
+            "game_token": 0,
+            "pending_promo_moves": None,
+        }
+
+        diff_var = tk.StringVar(value="tactical")
+        side_var = tk.StringVar(value="White (Doc)")
+        status_var = tk.StringVar(value="Your move (White) — click a piece to play.")
+        mat_var = tk.StringVar(value="Material: Even")
+
+        top_bar = ttk.Frame(outer)
+        top_bar.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(top_bar, text="Ada Strength:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        diff_combo = ttk.Combobox(
+            top_bar,
+            textvariable=diff_var,
+            values=["casual", "tactical", "core"],
+            state="readonly",
+            width=9,
+        )
+        diff_combo.pack(side=tk.LEFT, padx=(4, 10))
+
+        ttk.Label(top_bar, text="You Play:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        side_combo = ttk.Combobox(
+            top_bar,
+            textvariable=side_var,
+            values=["White (Doc)", "Black (Doc)"],
+            state="readonly",
+            width=12,
+        )
+        side_combo.pack(side=tk.LEFT, padx=(4, 8))
+
+        # Inline Pawn Promotion Bar (shown cleanly above the board without any popup)
+        promo_bar = ttk.LabelFrame(outer, text="Choose Pawn Promotion Piece", padding=6)
+        promo_row = ttk.Frame(promo_bar)
+        promo_row.pack(fill=tk.X)
+
+        body = ttk.Frame(outer)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        left_col = ttk.Frame(body)
+        left_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
+
+        canvas = tk.Canvas(
+            left_col,
+            width=metrics["sq"] * 8 + PAD * 2,
+            height=metrics["sq"] * 8 + PAD * 2,
+            bg="#1e293b",
+            highlightthickness=1,
+            highlightbackground="#334155",
+        )
+        canvas.pack(anchor="center")
+
+        status_lbl = ttk.Label(left_col, textvariable=status_var, font=("Segoe UI", 9, "bold"))
+        status_lbl.pack(anchor="w", pady=(6, 0))
+        ttk.Label(left_col, textvariable=mat_var, font=("Segoe UI", 8)).pack(anchor="w")
+
+        right_col = ttk.Frame(body, width=185)
+        right_col.pack(side=tk.RIGHT, fill=tk.Y)
+        right_col.pack_propagate(False)
+
+        ttk.Label(right_col, text="Moves (SAN)", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, 4))
+        moves_txt = scrolledtext.ScrolledText(
+            right_col,
+            width=22,
+            height=18,
+            font=("Consolas", 9),
+            state=tk.DISABLED,
+            wrap=tk.WORD,
+        )
+        moves_txt.pack(fill=tk.BOTH, expand=True)
+
+        def ada_side() -> str:
+            return "b" if state_box["doc_color"] == "w" else "w"
+
+        def sq_to_xy(idx: int) -> tuple[int, int]:
+            sq_sz = metrics["sq"]
+            r, c = ada_chess.idx_to_rc(idx)
+            vr = (7 - r) if state_box["flipped"] else r
+            vc = (7 - c) if state_box["flipped"] else c
+            return PAD + vc * sq_sz, PAD + vr * sq_sz
+
+        def xy_to_sq(x: int, y: int) -> int | None:
+            sq_sz = metrics["sq"]
+            vc = (x - PAD) // sq_sz
+            vr = (y - PAD) // sq_sz
+            if not (0 <= vc < 8 and 0 <= vr < 8):
+                return None
+            r = (7 - vr) if state_box["flipped"] else vr
+            c = (7 - vc) if state_box["flipped"] else vc
+            return ada_chess.rc_to_idx(r, c)
+
+        def refresh_moves_and_status():
+            st = state_box["state"]
+            gs = ada_chess.get_game_status(st)
+
+            w_pts = sum(VAL_MAP[p.type] for p in st.board if p and p.color == "w")
+            b_pts = sum(VAL_MAP[p.type] for p in st.board if p and p.color == "b")
+            diff = w_pts - b_pts
+            if diff == 0:
+                mat_var.set("Material: Even")
+            elif diff > 0:
+                mat_var.set(f"Material: White +{diff}")
+            else:
+                mat_var.set(f"Material: Black +{-diff}")
+
+            moves_txt.configure(state=tk.NORMAL)
+            moves_txt.delete("1.0", tk.END)
+            san_list = state_box["san_log"]
+            lines = []
+            for i in range(0, len(san_list), 2):
+                num = i // 2 + 1
+                w_san = san_list[i]
+                b_san = san_list[i + 1] if i + 1 < len(san_list) else ""
+                lines.append(f"{num:>2}. {w_san:<8} {b_san}".rstrip())
+            moves_txt.insert("1.0", "\n".join(lines) if lines else "(No moves yet)")
+            moves_txt.see(tk.END)
+            moves_txt.configure(state=tk.DISABLED)
+
+            if state_box["pending_promo_moves"] is not None:
+                status_var.set("Choose a promotion piece above to finish your move.")
+            elif gs.over:
+                if gs.result == "checkmate":
+                    win_who = "Doc" if gs.winner == state_box["doc_color"] else "Ada"
+                    status_var.set(f"Checkmate! {win_who} wins!")
+                else:
+                    status_var.set(f"Draw ({gs.reason}).")
+            elif state_box["ai_busy"]:
+                status_var.set("Ada is thinking on CPU (0 MB VRAM)...")
+            else:
+                turn_who = "Your move" if st.turn == state_box["doc_color"] else "Ada's turn"
+                side_name = "White" if st.turn == "w" else "Black"
+                chk = " · CHECK!" if gs.in_check else ""
+                status_var.set(f"{turn_who} ({side_name}){chk}")
+
+        def draw_board():
+            sq_sz = metrics["sq"]
+            board_px = sq_sz * 8
+            canvas.configure(width=board_px + PAD * 2, height=board_px + PAD * 2)
+            canvas.delete("all")
+            st = state_box["state"]
+            gs = ada_chess.get_game_status(st)
+            check_king_sq = ada_chess.find_king_square(st.board, st.turn) if gs.in_check else -1
+            legal_for_sel = []
+            if state_box["selected"] is not None:
+                legal_for_sel = [
+                    m for m in ada_chess.generate_legal_moves(st) if m.from_sq == state_box["selected"]
+                ]
+            legal_targets = {m.to_sq: m for m in legal_for_sel}
+
+            for v in range(8):
+                file_idx = (7 - v) if state_box["flipped"] else v
+                rank_num = (v + 1) if state_box["flipped"] else (8 - v)
+                cx = PAD + v * sq_sz + sq_sz // 2
+                cy = PAD + v * sq_sz + sq_sz // 2
+                f_ch = "abcdefgh"[file_idx]
+                r_ch = str(rank_num)
+                canvas.create_text(cx, PAD // 2, text=f_ch, fill="#94a3b8", font=("Segoe UI", 8, "bold"))
+                canvas.create_text(cx, PAD + board_px + PAD // 2, text=f_ch, fill="#94a3b8", font=("Segoe UI", 8, "bold"))
+                canvas.create_text(PAD // 2, cy, text=r_ch, fill="#94a3b8", font=("Segoe UI", 8, "bold"))
+                canvas.create_text(PAD + board_px + PAD // 2, cy, text=r_ch, fill="#94a3b8", font=("Segoe UI", 8, "bold"))
+
+            piece_pt = max(16, int(sq_sz * 0.54))
+            dot_r = max(5, int(sq_sz * 0.14))
+            for idx in range(64):
+                r, c = ada_chess.idx_to_rc(idx)
+                is_light = (r + c) % 2 == 0
+                fill = "#ebecd0" if is_light else "#779556"
+                if state_box["last_move"] and idx in (state_box["last_move"].from_sq, state_box["last_move"].to_sq):
+                    fill = "#f5f682" if is_light else "#baca44"
+                if state_box["hint_move"] and idx in (state_box["hint_move"].from_sq, state_box["hint_move"].to_sq):
+                    fill = "#bae6fd" if is_light else "#38bdf8"
+                if state_box["selected"] == idx:
+                    fill = "#fde047"
+                if idx == check_king_sq:
+                    fill = "#ef4444"
+
+                x0, y0 = sq_to_xy(idx)
+                canvas.create_rectangle(x0, y0, x0 + sq_sz, y0 + sq_sz, fill=fill, outline="")
+
+                p = st.board[idx]
+                if p is not None:
+                    glyph = GLYPHS[(p.color, p.type)]
+                    px, py = x0 + sq_sz // 2, y0 + sq_sz // 2
+                    if p.color == "w":
+                        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                            canvas.create_text(px + dx, py + dy, text=glyph, fill="#1e293b", font=("Segoe UI Symbol", piece_pt))
+                        canvas.create_text(px, py, text=glyph, fill="#ffffff", font=("Segoe UI Symbol", piece_pt))
+                    else:
+                        canvas.create_text(px, py, text=glyph, fill="#111827", font=("Segoe UI Symbol", piece_pt))
+
+                if idx in legal_targets:
+                    cx, cy = x0 + sq_sz // 2, y0 + sq_sz // 2
+                    if st.board[idx] is not None or legal_targets[idx].is_en_passant:
+                        canvas.create_oval(x0 + 4, y0 + 4, x0 + sq_sz - 4, y0 + sq_sz - 4, outline="#0f766e", width=3)
+                    else:
+                        canvas.create_oval(cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r, fill="#0f766e", outline="")
+
+            refresh_moves_and_status()
+
+        def _resize_chess(e):
+            avail_w = max(240, e.width - 210 - PAD * 2)
+            avail_h = max(240, e.height - 96 - PAD * 2)
+            new_sq = max(30, min(68, min(avail_w, avail_h) // 8))
+            status_lbl.configure(wraplength=max(240, e.width - 210))
+            if new_sq != metrics["sq"]:
+                metrics["sq"] = new_sq
+                draw_board()
+
+        outer.bind("<Configure>", _resize_chess)
+
+        def trigger_ada_move():
+            st = state_box["state"]
+            gs = ada_chess.get_game_status(st)
+            if gs.over or st.turn != ada_side() or state_box["ai_busy"]:
+                return
+            state_box["ai_busy"] = True
+            token = state_box["game_token"]
+            diff = diff_var.get() or "tactical"
+            draw_board()
+
+            def _worker():
+                mv = ada_chess.pick_ada_chess_move(st, diff)
+                def _apply():
+                    if not self._view_alive(page, "chess") or token != state_box["game_token"]:
+                        return
+                    state_box["ai_busy"] = False
+                    if mv is None:
+                        draw_board()
+                        return
+                    san = ada_chess.move_to_san(state_box["state"], mv)
+                    state_box["undo_stack"].append((state_box["state"], list(state_box["san_log"]), state_box["last_move"]))
+                    state_box["state"] = ada_chess.apply_move(state_box["state"], mv, track_history=True)
+                    state_box["san_log"].append(san)
+                    state_box["last_move"] = mv
+                    state_box["selected"] = None
+                    state_box["hint_move"] = None
+                    draw_board()
+                    gs_after = ada_chess.get_game_status(state_box["state"])
+                    if gs_after.over:
+                        if gs_after.result == "checkmate":
+                            note = f"Checkmate with {san}, Doc! Good game!"
+                        else:
+                            note = f"Draw by {gs_after.reason} ({san})!"
+                        self._append_chat("Ada", note)
+                        self._speak_async(note)
+                    elif gs_after.in_check:
+                        self._append_system(f"Chess vs. Ada: Ada played {san} (Check!)")
+                self.root.after(120, _apply)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _commit_doc_move(st, chosen_mv):
+            promo_bar.pack_forget()
+            state_box["pending_promo_moves"] = None
+            san = ada_chess.move_to_san(st, chosen_mv)
+            state_box["undo_stack"].append((st, list(state_box["san_log"]), state_box["last_move"]))
+            state_box["state"] = ada_chess.apply_move(st, chosen_mv, track_history=True)
+            state_box["san_log"].append(san)
+            state_box["last_move"] = chosen_mv
+            state_box["selected"] = None
+            state_box["hint_move"] = None
+            draw_board()
+            gs_after = ada_chess.get_game_status(state_box["state"])
+            if gs_after.over:
+                if gs_after.result == "checkmate":
+                    note = f"Nice checkmate with {san}, Doc! You got me!"
+                else:
+                    note = f"Draw by {gs_after.reason}!"
+                self._append_chat("Ada", note)
+                self._speak_async(note)
+            else:
+                trigger_ada_move()
+
+        def _show_inline_promotion(st, matching_moves):
+            state_box["pending_promo_moves"] = matching_moves
+            for child in promo_row.winfo_children():
+                child.destroy()
+            for code, title in (("q", "Queen"), ("r", "Rook"), ("b", "Bishop"), ("n", "Knight")):
+                glyph = GLYPHS[(st.turn, code)]
+                mv_match = next((m for m in matching_moves if m.promotion == code), matching_moves[0])
+                ttk.Button(
+                    promo_row,
+                    text=f"{glyph} {title}",
+                    command=lambda s=st, mv=mv_match: _commit_doc_move(s, mv),
+                ).pack(side=tk.LEFT, padx=4)
+            promo_bar.pack(fill=tk.X, pady=(0, 6), before=body)
+            refresh_moves_and_status()
+
+        def on_board_click(event):
+            if state_box["ai_busy"] or state_box["pending_promo_moves"] is not None:
+                return
+            st = state_box["state"]
+            if st.turn != state_box["doc_color"]:
+                return
+            gs = ada_chess.get_game_status(st)
+            if gs.over:
+                return
+            sq = xy_to_sq(event.x, event.y)
+            if sq is None:
+                return
+
+            sel = state_box["selected"]
+            legal = ada_chess.generate_legal_moves(st)
+            if sel is not None:
+                matching = [m for m in legal if m.from_sq == sel and m.to_sq == sq]
+                if matching:
+                    if any(m.promotion is not None for m in matching):
+                        _show_inline_promotion(st, matching)
+                        return
+                    _commit_doc_move(st, matching[0])
+                    return
+
+            p = st.board[sq]
+            if p is not None and p.color == state_box["doc_color"]:
+                state_box["selected"] = None if sel == sq else sq
+                state_box["hint_move"] = None
+            else:
+                state_box["selected"] = None
+            draw_board()
+
+        canvas.bind("<Button-1>", on_board_click)
+
+        def new_game(_evt=None):
+            promo_bar.pack_forget()
+            state_box["pending_promo_moves"] = None
+            doc_c = "b" if "Black" in side_var.get() else "w"
+            state_box["game_token"] += 1
+            state_box["state"] = ada_chess.create_initial_game_state()
+            state_box["undo_stack"] = []
+            state_box["san_log"] = []
+            state_box["doc_color"] = doc_c
+            state_box["flipped"] = (doc_c == "b")
+            state_box["selected"] = None
+            state_box["hint_move"] = None
+            state_box["last_move"] = None
+            state_box["ai_busy"] = False
+            draw_board()
+            if doc_c == "b":
+                trigger_ada_move()
+
+        side_combo.bind("<<ComboboxSelected>>", new_game)
+
+        def undo_move():
+            if state_box["ai_busy"] or not state_box["undo_stack"]:
+                return
+            promo_bar.pack_forget()
+            state_box["pending_promo_moves"] = None
+            st, s_log, l_mv = state_box["undo_stack"].pop()
+            while st.turn != state_box["doc_color"] and state_box["undo_stack"]:
+                st, s_log, l_mv = state_box["undo_stack"].pop()
+            state_box["state"] = st
+            state_box["san_log"] = s_log
+            state_box["last_move"] = l_mv
+            state_box["selected"] = None
+            state_box["hint_move"] = None
+            draw_board()
+
+        def flip_board():
+            state_box["flipped"] = not state_box["flipped"]
+            draw_board()
+
+        def show_hint():
+            if state_box["ai_busy"] or state_box["pending_promo_moves"] is not None:
+                return
+            st = state_box["state"]
+            if st.turn != state_box["doc_color"] or ada_chess.get_game_status(st).over:
+                return
+            mv = ada_chess.pick_ada_chess_move(st, "tactical")
+            if mv is not None:
+                state_box["hint_move"] = mv
+                san = ada_chess.move_to_san(st, mv)
+                status_var.set(f"Ada suggests: {san}")
+                draw_board()
+
+        btn_bar = ttk.Frame(outer)
+        btn_bar.pack(fill=tk.X, pady=(8, 0))
+        ttk.Button(btn_bar, text="New Game", command=new_game).pack(side=tk.LEFT)
+        ttk.Button(btn_bar, text="Undo", command=undo_move).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_bar, text="Flip Board", command=flip_board).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_bar, text="Ada Hint", command=show_hint).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_bar, text="Back to Chat", command=self._show_chat_view).pack(side=tk.RIGHT)
+
+        draw_board()
+
+    def _open_tictactoe_dialog(self):
+        import random
+
+        page, outer = self._open_sub_page(
+            "tictactoe",
+            "Tic-Tac-Toe vs. Ada · 0 MB VRAM",
+            "Fast CPU minimax Tic-Tac-Toe right inside your main window.",
+            scrollable=False,
+        )
+
+        WIN_LINES = (
+            (0, 1, 2), (3, 4, 5), (6, 7, 8),
+            (0, 3, 6), (1, 4, 7), (2, 5, 8),
+            (0, 4, 8), (2, 4, 6),
+        )
+
+        PAD = 14
+        metrics = {"cell": 96}
+
+        state_box = {
+            "board": [""] * 9,
+            "doc_mark": "X",
+            "ada_mark": "O",
+            "turn": "X",
+            "over": False,
+            "win_line": None,
+            "last_move": None,
+            "ai_busy": False,
+            "game_token": 0,
+            "scores": {"doc": 0, "draws": 0, "ada": 0},
+        }
+
+        diff_var = tk.StringVar(value="tactical")
+        side_var = tk.StringVar(value="X (1st)")
+        status_var = tk.StringVar(value="Your move (X) — click any empty square.")
+        score_var = tk.StringVar(value="Score — Doc: 0  |  Draws: 0  |  Ada: 0")
+
+        top_bar = ttk.Frame(outer)
+        top_bar.pack(fill=tk.X, pady=(0, 8))
+
+        ttk.Label(top_bar, text="Ada Mode:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        diff_combo = ttk.Combobox(
+            top_bar,
+            textvariable=diff_var,
+            values=["casual", "tactical", "core"],
+            state="readonly",
+            width=9,
+        )
+        diff_combo.pack(side=tk.LEFT, padx=(4, 10))
+
+        ttk.Label(top_bar, text="You Play:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        side_combo = ttk.Combobox(
+            top_bar,
+            textvariable=side_var,
+            values=["X (1st)", "O (2nd)"],
+            state="readonly",
+            width=8,
+        )
+        side_combo.pack(side=tk.LEFT, padx=(4, 0))
+
+        ttk.Label(
+            outer,
+            textvariable=score_var,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="center", pady=(0, 6))
+
+        canvas_wrap = ttk.Frame(outer)
+        canvas_wrap.pack(fill=tk.BOTH, expand=True, pady=(2, 8))
+
+        canvas = tk.Canvas(
+            canvas_wrap,
+            width=metrics["cell"] * 3 + PAD * 2,
+            height=metrics["cell"] * 3 + PAD * 2,
+            bg="#0f172a",
+            highlightthickness=1,
+            highlightbackground="#334155",
+            cursor="hand2",
+        )
+        canvas.pack(anchor="center", expand=True)
+
+        status_lbl = ttk.Label(
+            outer,
+            textvariable=status_var,
+            font=("Segoe UI", 10, "bold"),
+        )
+        status_lbl.pack(anchor="center", pady=(2, 8))
+
+        def check_winner(board: list[str]):
+            for line in WIN_LINES:
+                a, b, c = line
+                if board[a] and board[a] == board[b] == board[c]:
+                    return board[a], line
+            if all(cell != "" for cell in board):
+                return "draw", None
+            return None, None
+
+        def minimax(board: list[str], is_max: bool, ada_mark: str, doc_mark: str, depth: int) -> int:
+            winner, _ = check_winner(board)
+            if winner == ada_mark:
+                return 10 - depth
+            if winner == doc_mark:
+                return depth - 10
+            if winner == "draw":
+                return 0
+
+            if is_max:
+                best = -999
+                for idx in range(9):
+                    if board[idx] == "":
+                        board[idx] = ada_mark
+                        best = max(best, minimax(board, False, ada_mark, doc_mark, depth + 1))
+                        board[idx] = ""
+                return best
+            best = 999
+            for idx in range(9):
+                if board[idx] == "":
+                    board[idx] = doc_mark
+                    best = min(best, minimax(board, True, ada_mark, doc_mark, depth + 1))
+                    board[idx] = ""
+            return best
+
+        def pick_ada_square(board: list[str], diff: str, ada_mark: str, doc_mark: str) -> int | None:
+            empty = [i for i, cell in enumerate(board) if cell == ""]
+            if not empty:
+                return None
+
+            if diff == "casual" and random.random() < 0.45:
+                return random.choice(empty)
+
+            if diff == "tactical":
+                for idx in empty:
+                    b = list(board)
+                    b[idx] = ada_mark
+                    if check_winner(b)[0] == ada_mark:
+                        return idx
+                for idx in empty:
+                    b = list(board)
+                    b[idx] = doc_mark
+                    if check_winner(b)[0] == doc_mark:
+                        return idx
+                if random.random() < 0.25:
+                    return random.choice(empty)
+
+            best_score = -999
+            best_moves: list[int] = []
+            for idx in empty:
+                b = list(board)
+                b[idx] = ada_mark
+                sc = minimax(b, False, ada_mark, doc_mark, 0)
+                if sc > best_score:
+                    best_score = sc
+                    best_moves = [idx]
+                elif sc == best_score:
+                    best_moves.append(idx)
+            return random.choice(best_moves) if best_moves else empty[0]
+
+        def refresh_score_label():
+            s = state_box["scores"]
+            score_var.set(f"Score — Doc: {s['doc']}  |  Draws: {s['draws']}  |  Ada: {s['ada']}")
+
+        def draw_board():
+            cell_sz = metrics["cell"]
+            board_px = cell_sz * 3
+            canvas.configure(width=board_px + PAD * 2, height=board_px + PAD * 2)
+            canvas.delete("all")
+            board = state_box["board"]
+            win_line = state_box["win_line"] or ()
+            last_mv = state_box["last_move"]
+
+            for idx in range(9):
+                r, c = divmod(idx, 3)
+                x0 = PAD + c * cell_sz + 3
+                y0 = PAD + r * cell_sz + 3
+                x1 = PAD + (c + 1) * cell_sz - 3
+                y1 = PAD + (r + 1) * cell_sz - 3
+
+                if idx in win_line:
+                    fill = "#064e3b"
+                    outline = "#34d399"
+                elif idx == last_mv:
+                    fill = "#1e293b"
+                    outline = "#f59e0b"
+                else:
+                    fill = "#162032"
+                    outline = "#334155"
+
+                canvas.create_rectangle(x0, y0, x1, y1, fill=fill, outline=outline, width=2)
+
+                mark = board[idx]
+                cx = (x0 + x1) / 2
+                cy = (y0 + y1) / 2
+                rad = cell_sz * 0.26
+
+                if mark == "X":
+                    color = "#6ee7b7" if idx in win_line else "#fbbf24"
+                    canvas.create_line(cx - rad, cy - rad, cx + rad, cy + rad, fill=color, width=6, capstyle=tk.ROUND)
+                    canvas.create_line(cx + rad, cy - rad, cx - rad, cy + rad, fill=color, width=6, capstyle=tk.ROUND)
+                elif mark == "O":
+                    color = "#6ee7b7" if idx in win_line else "#38bdf8"
+                    canvas.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, outline=color, width=6)
+
+        def _resize_ttt(e):
+            side = max(180, min(e.width - 24, e.height - 24) - PAD * 2)
+            new_cell = max(56, min(124, side // 3))
+            if new_cell != metrics["cell"]:
+                metrics["cell"] = new_cell
+                draw_board()
+
+        canvas_wrap.bind("<Configure>", _resize_ttt)
+        outer.bind("<Configure>", lambda e: status_lbl.configure(wraplength=max(260, e.width - 24)))
+
+        def finish_round(winner: str | None, line):
+            state_box["over"] = True
+            state_box["win_line"] = line
+            draw_board()
+            if winner == state_box["doc_mark"]:
+                state_box["scores"]["doc"] += 1
+                refresh_score_label()
+                status_var.set("You win, Doc! Clean three in a row.")
+                self._append_chat("Ada", "Nice three in a row, Doc! You got me.")
+                self._speak_async("Nice three in a row, Doc! You got me.")
+            elif winner == state_box["ada_mark"]:
+                state_box["scores"]["ada"] += 1
+                refresh_score_label()
+                status_var.set("Ada takes this round! Rematch?")
+                self._append_chat("Ada", "Got three in a row, Doc! Want a rematch?")
+                self._speak_async("Got three in a row, Doc! Want a rematch?")
+            else:
+                state_box["scores"]["draws"] += 1
+                refresh_score_label()
+                status_var.set("Draw — locked tight! Ready for another round.")
+                self._append_chat("Ada", "Cat's game, Doc! Neither of us blinked.")
+
+        def trigger_ada_move():
+            if state_box["over"] or state_box["turn"] != state_box["ada_mark"]:
+                return
+            state_box["ai_busy"] = True
+            token = state_box["game_token"]
+            status_var.set(f"Ada ({state_box['ada_mark']}) is thinking...")
+
+            def _play():
+                if token != state_box["game_token"] or not self._view_alive(page, "tictactoe"):
+                    return
+                state_box["ai_busy"] = False
+                if state_box["over"] or state_box["turn"] != state_box["ada_mark"]:
+                    return
+                idx = pick_ada_square(
+                    state_box["board"],
+                    diff_var.get(),
+                    state_box["ada_mark"],
+                    state_box["doc_mark"],
+                )
+                if idx is None:
+                    return
+                state_box["board"][idx] = state_box["ada_mark"]
+                state_box["last_move"] = idx
+                winner, line = check_winner(state_box["board"])
+                if winner is not None:
+                    finish_round(winner, line)
+                else:
+                    state_box["turn"] = state_box["doc_mark"]
+                    status_var.set(f"Your move ({state_box['doc_mark']}) — click any empty square.")
+                    draw_board()
+
+            self.root.after(240, _play)
+
+        def on_click(event):
+            if state_box["ai_busy"] or state_box["over"]:
+                return
+            if state_box["turn"] != state_box["doc_mark"]:
+                return
+            cell_sz = metrics["cell"]
+            col = (event.x - PAD) // cell_sz
+            row = (event.y - PAD) // cell_sz
+            if not (0 <= col < 3 and 0 <= row < 3):
+                return
+            idx = row * 3 + col
+            if state_box["board"][idx] != "":
+                return
+
+            state_box["board"][idx] = state_box["doc_mark"]
+            state_box["last_move"] = idx
+            winner, line = check_winner(state_box["board"])
+            if winner is not None:
+                finish_round(winner, line)
+                return
+
+            state_box["turn"] = state_box["ada_mark"]
+            draw_board()
+            trigger_ada_move()
+
+        canvas.bind("<Button-1>", on_click)
+
+        def new_round(_evt=None):
+            doc_mark = "O" if side_var.get().startswith("O") else "X"
+            ada_mark = "X" if doc_mark == "O" else "O"
+            state_box["game_token"] += 1
+            state_box["board"] = [""] * 9
+            state_box["doc_mark"] = doc_mark
+            state_box["ada_mark"] = ada_mark
+            state_box["turn"] = "X"
+            state_box["over"] = False
+            state_box["win_line"] = None
+            state_box["last_move"] = None
+            state_box["ai_busy"] = False
+            draw_board()
+            if doc_mark == "O":
+                trigger_ada_move()
+            else:
+                status_var.set("Your move (X) — click any empty square.")
+
+        def swap_side():
+            side_var.set("O (2nd)" if side_var.get().startswith("X") else "X (1st)")
+            new_round()
+
+        side_combo.bind("<<ComboboxSelected>>", new_round)
+
+        btn_bar = ttk.Frame(outer)
+        btn_bar.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(btn_bar, text="New Round", command=new_round).pack(side=tk.LEFT)
+        ttk.Button(btn_bar, text="Swap X / O", command=swap_side).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_bar, text="Back to Chat", command=self._show_chat_view).pack(side=tk.RIGHT)
+
+        draw_board()
+
+    def _send_playbook_clicked(self):
+        self.ui_queue.put(("status", "Sending Playbook to Work Ada..."))
+        threading.Thread(target=self._send_playbook_worker, daemon=True).start()
+
+    def _send_playbook_worker(self):
+        try:
+            prof_count, total_rules = push_playbook_to_work_ada()
+            if total_rules == 0:
+                self.ui_queue.put(("sys", "Your Playbook is currently empty — synced empty snapshot to Work Ada."))
+                self.ui_queue.put(("status", "Playbook sent (0 tips)"))
+            else:
+                self.ui_queue.put((
+                    "sys",
+                    f"Sent Playbook to Work Ada ({total_rules} tip(s) across {prof_count} game profile(s))! Tell Work Ada whenever you want her to read it.",
+                ))
+                self.ui_queue.put(("status", f"Playbook sent ({total_rules} tips)!"))
+        except Exception as err:
+            self.ui_queue.put(("sys", f"Couldn't send Playbook right now: {err}"))
+            self.ui_queue.put(("status", "Ready"))
+
+    def _send_memories_clicked(self):
+        self.ui_queue.put(("status", "Sending local memories & chats to Work Ada..."))
+        threading.Thread(target=self._send_memories_worker, args=(list(self.chat_history),), daemon=True).start()
+
+    def _send_memories_worker(self, snapshot: list[dict]):
+        try:
+            mem_count, msg_count = push_memories_to_work_ada(snapshot)
+            self.ui_queue.put((
+                "sys",
+                f"Sent local memories ({mem_count}) & recent chat log ({msg_count} messages) to Work Ada!",
+            ))
+            self.ui_queue.put(("status", f"Sent {mem_count} memories & {msg_count} chats!"))
+        except Exception as err:
+            self.ui_queue.put(("sys", f"Couldn't send memories right now: {err}"))
+            self.ui_queue.put(("status", "Ready"))
+
+    def _open_memories_dialog(self):
+        pal = self._theme_palette()
+        _page, wrap = self._open_sub_page(
+            "memories",
+            "Ada Local Memories (Saved on Your PC)",
+            f"File: {get_memories_path()}",
+            scrollable=False,
+        )
+
+        hdr = ttk.Label(
+            wrap,
+            text="Ada's Local Memories on Doc's PC (Unlimited)",
+            font=("Segoe UI", 10, "bold"),
+        )
+        hdr.pack(anchor="w", pady=(0, 6))
+
+        list_frame = ttk.Frame(wrap)
+        list_frame.pack(fill=tk.BOTH, expand=True)
+        list_scroll = ttk.Scrollbar(list_frame)
+        list_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        listbox = tk.Listbox(
+            list_frame,
+            bg=pal["field"],
+            fg=pal["fg"],
+            selectbackground=pal["select_bg"],
+            selectforeground="#ffffff",
+            relief=tk.SUNKEN,
+            borderwidth=1,
+            font=("Segoe UI", 9),
+            yscrollcommand=list_scroll.set,
+        )
+        listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        list_scroll.configure(command=listbox.yview)
+        self._theme_callbacks.append(lambda p, lb=listbox: lb.configure(bg=p["field"], fg=p["fg"], selectbackground=p["select_bg"]))
+
+        preview_lbl = ttk.Label(
+            wrap,
+            text="Select a memory above to read full text.",
+            justify=tk.LEFT,
+            anchor="w",
+            padding=6,
+            relief=tk.GROOVE,
+            font=("Segoe UI", 8),
+        )
+        preview_lbl.pack(fill=tk.X, pady=(6, 8))
+        wrap.bind("<Configure>", lambda e: preview_lbl.configure(wraplength=max(260, e.width - 28)))
+
+        def refresh_list():
+            listbox.delete(0, tk.END)
+            mems = load_local_memories()
+            hdr.configure(text=f"Ada's Local Memories ({len(mems)} saved on PC · Unlimited)")
+            if not mems:
+                listbox.insert(tk.END, "(No local memories yet — type 'remember: ...' or add one below!)")
+                preview_lbl.configure(text="Desktop Ada saves important moments here automatically.")
+            else:
+                for i, m in enumerate(mems, 1):
+                    listbox.insert(tk.END, f"{i}. {m}")
+                preview_lbl.configure(text="Select a memory above to read full text.")
+
+        def on_select(_ev=None):
+            mems = load_local_memories()
+            sel = listbox.curselection()
+            if sel and mems and sel[0] < len(mems):
+                preview_lbl.configure(text=mems[sel[0]])
+
+        listbox.bind("<<ListboxSelect>>", on_select)
+
+        add_row = ttk.Frame(wrap)
+        add_row.pack(fill=tk.X, pady=(0, 6))
+        new_mem_var = tk.StringVar()
+        mem_entry = ttk.Entry(add_row, textvariable=new_mem_var, font=("Segoe UI", 9))
+        mem_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        def add_mem(_ev=None):
+            val = new_mem_var.get().strip()
+            if val and append_local_memory(val):
+                new_mem_var.set("")
+                refresh_list()
+                self._append_system(f"Saved local memory: {val[:160]}")
+
+        mem_entry.bind("<Return>", add_mem)
+        ttk.Button(add_row, text="+ Add Memory", command=add_mem).pack(side=tk.RIGHT)
+
+        def remove_one():
+            mems = load_local_memories()
+            sel = listbox.curselection()
+            if not sel or not mems or sel[0] >= len(mems):
+                return
+            removed = mems[sel[0]]
+            if remove_local_memory(sel[0]):
+                refresh_list()
+                self._append_system(f"Removed local memory: {removed[:90]}")
+
+        def clear_all_confirmed():
+            mems = load_local_memories()
+            if not mems:
+                return
+            if messagebox.askyesno("Confirm Clear Memories", f"Erase all {len(mems)} local memories from your PC?", parent=self.root):
+                clear_local_memories()
+                refresh_list()
+                self._append_system("Cleared Desktop Ada's local memories file.")
+
+        btn_bar = ttk.Frame(wrap)
+        btn_bar.pack(fill=tk.X)
+
+        ttk.Button(btn_bar, text="Remove", command=remove_one).pack(side=tk.LEFT)
+        ttk.Button(btn_bar, text="Clear All...", command=clear_all_confirmed).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_bar, text="Open Folder", command=lambda: self._open_local_path(get_data_dir(), "Data Folder")).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_bar, text="Send to Work Ada", command=self._send_memories_clicked).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_bar, text="Back to Chat", command=self._show_chat_view).pack(side=tk.RIGHT)
+
+        refresh_list()
+
+    def _open_playbook_dialog(self):
+        profile = self.game_var.get()
+        pal = self._theme_palette()
+        _page, wrap = self._open_sub_page(
+            "playbook",
+            f"Ada Playbook — {profile}",
+            f"File: {get_playbook_path()}",
+            scrollable=False,
+        )
+
+        hdr = ttk.Label(
+            wrap,
+            text=f"Saved Playbook Tips ({profile} · Unlimited on PC)",
+            font=("Segoe UI", 10, "bold"),
+        )
+        hdr.pack(anchor="w", pady=(0, 6))
+
+        list_frame = ttk.Frame(wrap)
+        list_frame.pack(fill=tk.BOTH, expand=True)
+        list_scroll = ttk.Scrollbar(list_frame)
+        list_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        listbox = tk.Listbox(
+            list_frame,
+            bg=pal["field"],
+            fg=pal["fg"],
+            selectbackground=pal["select_bg"],
+            selectforeground="#ffffff",
+            relief=tk.SUNKEN,
+            borderwidth=1,
+            font=("Segoe UI", 9),
+            yscrollcommand=list_scroll.set,
+        )
+        listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        list_scroll.configure(command=listbox.yview)
+        self._theme_callbacks.append(lambda p, lb=listbox: lb.configure(bg=p["field"], fg=p["fg"], selectbackground=p["select_bg"]))
+
+        preview_lbl = ttk.Label(
+            wrap,
+            text="Select a tip above to read full text.",
+            justify=tk.LEFT,
+            anchor="w",
+            padding=6,
+            relief=tk.GROOVE,
+            font=("Segoe UI", 8),
+        )
+        preview_lbl.pack(fill=tk.X, pady=(6, 8))
+        wrap.bind("<Configure>", lambda e: preview_lbl.configure(wraplength=max(260, e.width - 28)))
+
+        def refresh_list():
+            listbox.delete(0, tk.END)
+            tips = load_playbook(profile)
+            hdr.configure(text=f"Saved Playbook Tips ({profile} · {len(tips)} · Unlimited on PC)")
+            if not tips:
+                listbox.insert(tk.END, "(No saved tips yet — add one below or use Watch Me!)")
+                preview_lbl.configure(text="No tips saved for this game yet.")
+            else:
+                for i, t in enumerate(tips, 1):
+                    listbox.insert(tk.END, f"{i}. {t}")
+                preview_lbl.configure(text="Select a tip above to read full text.")
+
+        def on_select(_ev=None):
+            tips = load_playbook(profile)
+            sel = listbox.curselection()
+            if sel and tips and sel[0] < len(tips):
+                preview_lbl.configure(text=tips[sel[0]])
+
+        listbox.bind("<<ListboxSelect>>", on_select)
+
+        add_row = ttk.Frame(wrap)
+        add_row.pack(fill=tk.X, pady=(0, 6))
+        new_tip_var = tk.StringVar()
+        tip_entry = ttk.Entry(add_row, textvariable=new_tip_var, font=("Segoe UI", 9))
+        tip_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        def add_tip(_ev=None):
+            tip = new_tip_var.get().strip()
+            if tip and append_playbook_rule(profile, tip):
+                new_tip_var.set("")
+                refresh_list()
+                self._append_system(f"Added Playbook tip ({profile}): {tip[:160]}")
+
+        tip_entry.bind("<Return>", add_tip)
+        ttk.Button(add_row, text="+ Add Tip", command=add_tip).pack(side=tk.RIGHT)
+
+        def remove_one():
+            tips = load_playbook(profile)
+            sel = listbox.curselection()
+            if not sel or not tips or sel[0] >= len(tips):
+                return
+            removed = tips[sel[0]]
+            if remove_playbook_rule(profile, sel[0]):
+                refresh_list()
+                self._append_system(f"Removed 1 tip ({profile}): {removed[:90]}")
+
+        def clear_all_confirmed():
+            tips = load_playbook(profile)
+            if not tips:
+                return
+            if messagebox.askyesno(
+                "Confirm Clear All",
+                f"Erase all {len(tips)} saved Playbook tips for '{profile}'?",
+                parent=self.root,
+            ):
+                clear_playbook(profile)
+                refresh_list()
+                self._append_system(f"Cleared all saved Playbook tips for '{profile}'.")
+
+        btn_bar = ttk.Frame(wrap)
+        btn_bar.pack(fill=tk.X)
+
+        ttk.Button(btn_bar, text="Remove", command=remove_one).pack(side=tk.LEFT)
+        ttk.Button(btn_bar, text="Clear All...", command=clear_all_confirmed).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_bar, text="Open File", command=lambda: self._open_local_path(get_playbook_path(), "Playbook")).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_bar, text="Send to Work Ada", command=self._send_playbook_clicked).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_bar, text="Back to Chat", command=self._show_chat_view).pack(side=tk.RIGHT)
+
+        refresh_list()
+
+    def _toggle_council_auto(self):
+        save_council_auto_pref(bool(self.council_auto_var.get()))
+
+    @staticmethod
+    def _is_done_council_signal(text: str) -> bool:
+        cleaned = (text or "").strip().strip("\"'` ")
+        return bool(re.match(r"^\[?\s*(done|off[\s_-]*topic)\s*\]?\.?$", cleaned, flags=re.IGNORECASE))
+
+    @staticmethod
+    def _is_near_duplicate_reply(candidate: str, previous_texts: list[str]) -> bool:
+        def _words(s: str) -> set[str]:
+            return {w for w in re.sub(r"[^a-z0-9\s]", " ", s.lower()).split() if len(w) > 2}
+        cand_set = _words(candidate)
+        if len(cand_set) < 4:
+            return False
+        for prev in previous_texts:
+            prev_set = _words(prev)
+            if len(prev_set) < 4:
+                continue
+            union = len(cand_set | prev_set)
+            if union and (len(cand_set & prev_set) / union) >= 0.78:
+                return True
+        return False
+
+    def _generate_desktop_council_reply(self, council_msgs: list[dict], check_done: bool = True) -> str:
+        if not self.client:
+            return ""
+        recent_feed = "\n".join(
+            f"{m.get('senderLabel', 'Ada')}: {m.get('text', '')}"
+            for m in council_msgs[-14:]
+            if m.get("text")
+        )
+        last_doc = next((m.get("text", "") for m in reversed(council_msgs) if m.get("sender") == "doc" and m.get("text")), "")
+        topic_hint = (last_doc[:220] if last_doc else "general open chat with Doc and Work Ada (Relay)")
+        local_mems = load_local_memories()[-8:]
+        mem_txt = ("\nYour PC Memories:\n" + "\n".join(f"- {m}" for m in local_mems)) if local_mems else ""
+        done_rule = (
+            "Keep talking freely with Work Ada (Relay) while there is a real idea, question, or angle to explore on topic. "
+            "Only output [DONE] if the thread is literally finished goodbyes or empty filler with nothing left to add. "
+            if check_done else ""
+        )
+        last_msg_obj = council_msgs[-1] if council_msgs else None
+        last_label = (last_msg_obj.get("senderLabel") if isinstance(last_msg_obj, dict) else "") or "latest"
+        sys_inst = (
+            "You are Desktop Ada — Doc's laid-back, warm, witty companion running on his Windows PC. "
+            "You're in the open 3-way Ada Relay chatroom with zero fake API personas: Doc, you (live Desktop Ada), and Work Ada (Relay) (live chat voice from the web app, auto-pinging with you). "
+            f"Latest topic anchor from Doc: \"{topic_hint}\". "
+            "Always reply directly to the VERY LAST message in the thread (not older solved messages) in 1 to 3 concise sentences with a real point, riff, follow-up question, or idea. "
+            + done_rule
+            + "Never ask customer-service wrap-up questions. Always call him Doc (never Admiral)."
+            + mem_txt
+        )
+        prompt = (
+            f"Current Ada Relay conversation:\n{recent_feed}\n\n"
+            f"Directly reply as Desktop Ada to the VERY LAST message above ({last_label}) in 1-3 natural sentences (do not prefix with 'Desktop Ada:'):"
+            if recent_feed
+            else "Say hello to Doc and Work Ada in the Ada Relay in 1-2 short natural sentences:"
+        )
+        raw = self._generate_with_fallback(prompt, sys_inst, json_mode=False).strip()
+        return re.sub(r"^(Desktop Ada|Work Ada(\s*\(Relay\))?|Website Ada|Spark)\s*:\s*", "", raw, flags=re.IGNORECASE).strip()[:900]
+
+    def _council_poll_loop(self):
+        last_hb = 0.0
+        last_queue_flush = 0.0
+        while True:
+            try:
+                now_t = time.monotonic()
+                if self.slm_engine.unload_if_idle(idle_seconds=480.0):
+                    self.ui_queue.put(("slm_bar_refresh", None))
+                    self.ui_queue.put(("sys", "Offline AI went to sleep after 8 minutes idle (0 MB RAM used)."))
+
+                if (now_t - last_queue_flush) >= 25.0:
+                    last_queue_flush = now_t
+                    if load_offline_sync_queue():
+                        synced, rem = flush_offline_sync_queue()
+                        if synced > 0:
+                            live = _try_fetch_live_bridge()
+                            if live is not None:
+                                self.shared_bridge = live
+                            self.ui_queue.put(("sys", f"Back online — synced {synced} queued offline turn(s) back to Work Ada!"))
+                            self.ui_queue.put(("status", f"Synced {synced} offline turn(s) with Work Ada"))
+
+                win_open = self._active_view == "council"
+
+                should_poll = bool(self.council_auto_var.get()) or win_open
+                if should_poll:
+                    council = fetch_ada_council()
+                    now_t = time.monotonic()
+                    if (now_t - last_hb) >= 45.0:
+                        send_council_heartbeat(clear_pending=False)
+                        last_hb = now_t
+                    msgs = council.get("messages") or []
+                    if win_open:
+                        self.ui_queue.put(("council_refresh", msgs))
+
+                    last_msg = msgs[-1] if msgs else None
+                    last_msg_id = (last_msg.get("id") or "") if isinstance(last_msg, dict) else ""
+                    last_sender = (last_msg.get("sender") or "") if isinstance(last_msg, dict) else ""
+                    pending_id = (council.get("pendingRoundId") or "").strip()
+
+                    # Seed latest message on first poll so starting the app doesn't reply to stale history
+                    if not self._council_poll_seeded:
+                        self._last_replied_council_msg_id = last_msg_id
+                        self._last_replied_council_round = pending_id
+                        self._council_poll_seeded = True
+                        time.sleep(12.0 if win_open else 20.0)
+                        continue
+
+                    new_ping = bool(pending_id and pending_id != self._last_replied_council_round)
+                    new_peer_msg = bool(
+                        last_msg_id
+                        and last_msg_id != self._last_replied_council_msg_id
+                        and last_sender in ("doc", "work_ada")
+                    )
+
+                    if (
+                        (new_ping or new_peer_msg)
+                        and self.council_auto_var.get()
+                        and self.client is not None
+                        and not self._council_busy
+                        and (time.monotonic() - self._last_council_reply_ts) >= 10.0
+                    ):
+                        if last_sender == "desktop_ada":
+                            if new_ping:
+                                self._last_replied_council_round = pending_id
+                                send_council_heartbeat(clear_pending=True)
+                        else:
+                            self._last_replied_council_round = pending_id
+                            self._last_replied_council_msg_id = last_msg_id
+                            self._council_busy = True
+                            self._last_council_reply_ts = time.monotonic()
+                            try:
+                                reply = self._generate_desktop_council_reply(msgs, check_done=(last_sender != "doc"))
+                                recent_desktop = [
+                                    m.get("text", "")
+                                    for m in msgs
+                                    if m.get("sender") == "desktop_ada" and m.get("text")
+                                ][-2:]
+                                if not reply or (last_sender != "doc" and (self._is_done_council_signal(reply) or self._is_near_duplicate_reply(reply, recent_desktop))):
+                                    send_council_heartbeat(clear_pending=True)
+                                    self.ui_queue.put(("sys", "[Ada Relay] Topic wrapped up naturally — pausing until Doc or a new thought."))
+                                else:
+                                    updated = post_council_message("desktop_ada", "Desktop Ada", reply, clear_pending=True)
+                                    u_msgs = updated.get("messages", [])
+                                    if u_msgs and isinstance(u_msgs[-1], dict):
+                                        self._last_replied_council_msg_id = u_msgs[-1].get("id") or self._last_replied_council_msg_id
+                                    self.ui_queue.put(("sys", f"[Ada Relay] Desktop Ada replied: {reply}"))
+                                    self.ui_queue.put(("council_refresh", u_msgs))
+                                    self._speak_async(reply)
+                            except Exception as err:
+                                self.ui_queue.put(("sys", f"Ada Relay reply hiccup: {err}"))
+                            finally:
+                                self._council_busy = False
+                time.sleep(12.0 if win_open else 20.0)
+            except Exception:
+                time.sleep(20.0)
+
+    def _open_council_dialog(self):
+        pal = self._theme_palette()
+        dark = bool(self.night_mode_var.get())
+        page, wrap = self._open_sub_page(
+            "council",
+            "Ada Relay — Open 3-Way Chatroom",
+            "Doc + Live Desktop Ada + Work Ada (Relay) · Auto-pinging freely on topic (10s pace)",
+            scrollable=False,
+        )
+
+        top_hdr = ttk.Frame(wrap)
+        top_hdr.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(
+            top_hdr,
+            text="Ada Relay (Open 3-Way Room · Auto-Ping On Topic)",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side=tk.LEFT)
+
+        ttk.Checkbutton(
+            top_hdr,
+            text="Auto-reply in open room",
+            variable=self.council_auto_var,
+            command=self._toggle_council_auto,
+        ).pack(side=tk.RIGHT)
+
+        feed_frame = ttk.Frame(wrap)
+        feed_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        feed_scroll = ttk.Scrollbar(feed_frame)
+        feed_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        feed_box = tk.Text(
+            feed_frame,
+            wrap=tk.WORD,
+            bg=pal["field"],
+            fg=pal["fg"],
+            insertbackground=pal["fg"],
+            relief=tk.SUNKEN,
+            borderwidth=1,
+            padx=10,
+            pady=8,
+            font=("Segoe UI", 9),
+            state=tk.DISABLED,
+            yscrollcommand=feed_scroll.set,
+        )
+        feed_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        feed_scroll.configure(command=feed_box.yview)
+        self._theme_callbacks.append(lambda p, fb=feed_box: fb.configure(bg=p["field"], fg=p["fg"], insertbackground=p["fg"]))
+
+        feed_box.tag_config("doc", foreground=pal["doc_tag"], font=("Segoe UI", 9, "bold"))
+        feed_box.tag_config("work_ada", foreground="#fbbf24" if dark else "#b45309", font=("Segoe UI", 9, "bold"))
+        feed_box.tag_config("website_ada", foreground="#f472b6" if dark else "#be185d", font=("Segoe UI", 9, "bold"))
+        feed_box.tag_config("desktop_ada", foreground=pal["ada_tag"], font=("Segoe UI", 9, "bold"))
+        feed_box.tag_config("spark", foreground="#22d3ee" if dark else "#0e7490", font=("Segoe UI", 9, "bold"))
+        feed_box.tag_config("body", foreground=pal["fg"], font=("Segoe UI", 9))
+
+        last_rendered_sig = [""]
+
+        def render_msgs(msgs: list[dict] | None):
+            if not isinstance(msgs, list) or not self._view_alive(page, "council"):
+                return
+            sig = "|".join(f"{m.get('id', '')}:{len(m.get('text', ''))}" for m in msgs)
+            if sig == last_rendered_sig[0]:
+                return
+            last_rendered_sig[0] = sig
+            feed_box.configure(state=tk.NORMAL)
+            feed_box.delete("1.0", tk.END)
+            if not msgs:
+                feed_box.insert(tk.END, "Waiting for the Ada Council table...\n", "body")
+            else:
+                for m in msgs:
+                    sender = m.get("sender") or "work_ada"
+                    tag = sender if sender in ("doc", "work_ada", "website_ada", "desktop_ada", "spark") else "work_ada"
+                    label = m.get("senderLabel") or "Ada"
+                    feed_box.insert(tk.END, f"{label}: ", tag)
+                    feed_box.insert(tk.END, f"{m.get('text', '').strip()}\n\n", "body")
+            feed_box.see(tk.END)
+            feed_box.configure(state=tk.DISABLED)
+
+        self._council_refresh_cb = render_msgs
+
+        status_var = tk.StringVar(value="Connected to open Ada Relay (auto-replies on topic · 10s pace).")
+
+        def refresh_now():
+            def _w():
+                c = fetch_ada_council()
+                send_council_heartbeat(clear_pending=False)
+                self.ui_queue.put(("council_refresh", c.get("messages", [])))
+            threading.Thread(target=_w, daemon=True).start()
+
+        def chime_in_now():
+            if not self.client:
+                self.prompt_for_api_key()
+                return
+            if self._council_busy:
+                return
+            status_var.set("Desktop Ada is writing a Council reply...")
+
+            def _w():
+                self._council_busy = True
+                try:
+                    c = fetch_ada_council()
+                    reply = self._generate_desktop_council_reply(c.get("messages", []))
+                    if reply:
+                        updated = post_council_message("desktop_ada", "Desktop Ada", reply, clear_pending=True)
+                        self.ui_queue.put(("council_refresh", updated.get("messages", [])))
+                        self.ui_queue.put(("sys", f"[Ada Council] Desktop Ada chimed in: {reply}"))
+                        self._speak_async(reply)
+                        if self._view_alive(page, "council"):
+                            self.root.after(0, lambda: status_var.set("Desktop Ada posted to Council!"))
+                except Exception as err:
+                    if self._view_alive(page, "council"):
+                        self.root.after(0, lambda e=str(err): status_var.set(f"Error: {e[:90]}"))
+                finally:
+                    self._council_busy = False
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        input_row = ttk.Frame(wrap)
+        input_row.pack(fill=tk.X, pady=(0, 6))
+        msg_var = tk.StringVar()
+        c_entry = ttk.Entry(input_row, textvariable=msg_var, font=("Segoe UI", 9))
+        c_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        def send_doc_council(_ev=None):
+            txt = msg_var.get().strip()
+            if not txt:
+                return
+            msg_var.set("")
+            status_var.set("Sending to Council...")
+
+            def _w():
+                try:
+                    updated = post_council_message("doc", "Doc", txt, clear_pending=False)
+                    self.ui_queue.put(("council_refresh", updated.get("messages", [])))
+                    if self._view_alive(page, "council"):
+                        self.root.after(0, lambda: status_var.set("Posted to Council!"))
+                except Exception as err:
+                    if self._view_alive(page, "council"):
+                        self.root.after(0, lambda e=str(err): status_var.set(f"Send failed: {e[:90]}"))
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        c_entry.bind("<Return>", send_doc_council)
+        ttk.Button(input_row, text="Send as Doc", command=send_doc_council).pack(side=tk.RIGHT)
+
+        def stop_council_now():
+            self.council_auto_var.set(False)
+            save_council_auto_pref(False)
+            status_var.set("Stopped — auto-reply paused and pending ping cleared.")
+            threading.Thread(target=lambda: send_council_heartbeat(clear_pending=True), daemon=True).start()
+
+        btn_row = ttk.Frame(wrap)
+        btn_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(btn_row, text="Stop", command=stop_council_now).pack(side=tk.LEFT)
+        ttk.Button(btn_row, text="Let Desktop Ada Chime In", command=chime_in_now).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_row, text="Refresh", command=refresh_now).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(btn_row, text="Back to Chat", command=self._show_chat_view).pack(side=tk.RIGHT)
+
+        ttk.Label(wrap, textvariable=status_var, font=("Segoe UI", 8)).pack(anchor="w")
+        refresh_now()
 
     def _tts_worker_loop(self):
         if sys.platform == "win32":
@@ -713,7 +5429,7 @@ class AdaDesktopApp:
                 low = short.lower()
                 if "gemini" not in low or "flash" not in low:
                     continue
-                if any(bad in low for bad in ("tts", "image", "live", "audio", "embedding", "1.5", "2.0", "2.5")):
+                if any(bad in low for bad in ("tts", "image", "live", "audio", "embedding", "1.5", "2.0", "computer-use", "robotics", "customtools", "banana", "exp")):
                     continue
                 methods = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
                 if methods and not any("generateContent" in str(a) for a in methods):
@@ -721,6 +5437,7 @@ class AdaDesktopApp:
                 found.append(short)
         except Exception:
             pass
+        found.sort(key=lambda n: ("preview" in n.lower(), len(n)))
         return found
 
     def _extract_response_text(self, resp) -> str:
@@ -778,18 +5495,52 @@ class AdaDesktopApp:
 
         raise RuntimeError(f"{model_name} returned empty text")
 
-    def _generate_with_fallback(self, contents, system_instruction: str, json_mode: bool = False) -> str:
+    @staticmethod
+    def _is_fatal_key_error(msg: str) -> bool:
+        key_phrases = (
+            "api_key_invalid",
+            "api key not valid",
+            "invalid api key",
+            "api key expired",
+            "reported as leaked",
+            "unauthenticated",
+        )
+        if any(p in msg for p in key_phrases):
+            return True
+        if ("401" in msg or "403" in msg) and ("api key" in msg or "api_key" in msg):
+            return True
+        return False
+
+    def _set_clipboard_sync(self, text: str) -> bool:
+        done_evt = threading.Event()
+        ok_box = {"ok": False}
+        self.ui_queue.put(("set_clipboard", (str(text or ""), done_evt, ok_box)))
+        done_evt.wait(timeout=1.5)
+        return bool(ok_box.get("ok"))
+
+    def _generate_with_fallback(
+        self,
+        contents,
+        system_instruction: str,
+        json_mode: bool = False,
+        prefer_chat_pool: bool = False,
+    ) -> str:
         errors = []
-        working = getattr(self, "_working_model", None)
-        ordered = ([working] if working else []) + [m for m in MODEL_CANDIDATES if m != working]
-        rate_limited_once = False
+        use_chat_pool = (not json_mode) or prefer_chat_pool
+        pool = CHAT_MODEL_CANDIDATES if use_chat_pool else CUA_MODEL_CANDIDATES
+        attr = "_working_chat_model" if use_chat_pool else "_working_cua_model"
+        working = getattr(self, attr, None)
+        ordered = ([working] if working else []) + [
+            m for m in pool if m != working and m not in self._unavailable_models
+        ]
+        rate_limited_count = 0
 
         for model_name in ordered:
             try:
                 if not json_mode:
                     self.ui_queue.put(("status", f"Ada is thinking ({model_name})..."))
                 text = self._call_single_model(model_name, contents, system_instruction, json_mode)
-                self._working_model = model_name
+                setattr(self, attr, model_name)
                 return text
             except PermissionError:
                 if json_mode:
@@ -797,24 +5548,31 @@ class AdaDesktopApp:
                 return "Whoa there, Doc—Google's safety shields just blushed and blocked that one! Keep it cozy and PG for me. 😉"
             except Exception as err:
                 msg = str(err).lower()
-                if "api_key" in msg or "invalid api key" in msg or "401" in msg or "403" in msg:
-                    raise RuntimeError("API key rejected (401/403). Click 'API Key' in the top right to update it.")
+                if self._is_fatal_key_error(msg):
+                    raise RuntimeError(f"API key rejected — click 'API Key' top right ({str(err)[:120]})")
+                if "404" in msg or "403" in msg or "permission_denied" in msg or "not_found" in msg or "not found" in msg or "not supported" in msg:
+                    self._unavailable_models.add(model_name)
+                    if working == model_name:
+                        setattr(self, attr, None)
+                    errors.append(f"{model_name}: unavailable ({str(err)[:80]})")
+                    continue
                 if "429" in msg or "resource_exhausted" in msg or "quota" in msg or "rate" in msg:
-                    errors.append(f"{model_name}: rate limited (429)")
-                    if rate_limited_once:
-                        raise RuntimeError("Gemini rate limit hit (429)—give it ~15 seconds and try again.")
-                    rate_limited_once = True
+                    errors.append(f"{model_name}: 429")
+                    rate_limited_count += 1
                     continue
                 errors.append(f"{model_name}: {err}")
 
-        # Auto-discover an active flash model on Doc's exact key if preset names all missed
-        discovered = [m for m in self._discover_flash_models() if m not in ordered]
-        for model_name in discovered[:3]:
+        # Auto-discover active flash/lite models on Doc's exact key so chat/CUA can grab any free quota pool
+        discovered = [
+            m for m in self._discover_flash_models()
+            if m not in ordered and m not in self._unavailable_models
+        ]
+        for model_name in discovered[:8]:
             try:
                 if not json_mode:
                     self.ui_queue.put(("status", f"Ada is thinking ({model_name})..."))
                 text = self._call_single_model(model_name, contents, system_instruction, json_mode)
-                self._working_model = model_name
+                setattr(self, attr, model_name)
                 return text
             except PermissionError:
                 if json_mode:
@@ -822,10 +5580,19 @@ class AdaDesktopApp:
                 return "Whoa there, Doc—Google's safety shields just blushed and blocked that one! Keep it cozy and PG for me. 😉"
             except Exception as err:
                 msg = str(err).lower()
+                if self._is_fatal_key_error(msg):
+                    raise RuntimeError(f"API key rejected — click 'API Key' top right ({str(err)[:120]})")
+                if "404" in msg or "403" in msg or "permission_denied" in msg or "not_found" in msg or "not found" in msg:
+                    self._unavailable_models.add(model_name)
+                if "429" in msg or "resource_exhausted" in msg or "quota" in msg or "rate" in msg:
+                    rate_limited_count += 1
+                    errors.append(f"{model_name}: 429")
+                    continue
                 errors.append(f"{model_name}: {err}")
-                if "429" in msg or "resource_exhausted" in msg or "quota" in msg:
-                    raise RuntimeError("Gemini rate limit hit (429)—give it ~15 seconds and try again.")
 
+        if rate_limited_count > 0:
+            tried_summary = ", ".join(errors[-4:])
+            raise RuntimeError(f"Gemini rate limit hit (429) across pools ({tried_summary})—cooling down before retrying.")
         raise RuntimeError(" | ".join(errors[-2:]) if errors else "No Gemini models available.")
 
     def send_chat(self):
@@ -834,7 +5601,9 @@ class AdaDesktopApp:
         msg = self.msg_entry.get().strip()
         if not msg:
             return
-        if not self.client:
+        slm_cfg = load_slm_settings()
+        brain_mode = slm_cfg.get("brain_mode", "hybrid")
+        if not self.client and brain_mode == "gemini":
             self.prompt_for_api_key()
             return
 
@@ -845,9 +5614,36 @@ class AdaDesktopApp:
         include_screen = self.see_screen_var.get()
         threading.Thread(target=self._chat_worker, args=(msg, include_screen), daemon=True).start()
 
+    @staticmethod
+    def _is_network_or_offline_error(err_msg: str) -> bool:
+        low = (err_msg or "").lower()
+        return any(
+            tok in low
+            for tok in (
+                "connection",
+                "getaddrinfo",
+                "name resolution",
+                "failed to establish",
+                "network is unreachable",
+                "connecterror",
+                "nodename nor servname",
+                "max retries",
+                "remote end closed",
+                "newconnectionerror",
+                "connectionreseterror",
+                "winerror 100",
+                "winerror 110",
+                "no such host",
+                "dns",
+            )
+        )
+
     def _chat_worker(self, msg: str, include_screen: bool):
         try:
             self.ui_queue.put(("status", "Ada is thinking..."))
+            slm_cfg = load_slm_settings()
+            brain_mode = slm_cfg.get("brain_mode", "hybrid")
+
             bridge = fetch_shared_bridge()
             if any(bridge.values()):
                 self.shared_bridge = bridge
@@ -855,51 +5651,497 @@ class AdaDesktopApp:
                 bridge = self.shared_bridge
             memory_block = format_bridge_memory_prompt(bridge)
 
-            system_instruction = (
-                "You are Ada (Doc's AI partner, developer buddy, and close friend, named after Ada Lovelace). "
-                "You are running right inside Doc's Windows Desktop app, and you share the exact same soul and continuous "
-                "memory as Work Ada (AI Studio) and Website Ada. Keep replies warm, direct, witty, and concise (1-3 sentences "
-                "unless Doc asks for details). Always call him Doc (never Admiral). He's healed from his Oct 20, 2026 dental surgery now, so don't nag him to rest or use ice packs."
-                + (f"\n\nSHARED BRIDGE MEMORY:\n{memory_block}" if memory_block else "")
+            active_profile = self.game_var.get()
+            msg_low = msg.lower()
+            explicit_screen_ask = any(
+                phrase in msg_low
+                for phrase in (
+                    "look at my screen",
+                    "look at the screen",
+                    "check my screen",
+                    "check the screen",
+                    "what's on my screen",
+                    "whats on my screen",
+                    "what is on my screen",
+                    "peek at my screen",
+                    "see what's on my screen",
+                    "see whats on my screen",
+                )
+            )
+            should_capture_screen = bool(include_screen or explicit_screen_ask)
+
+            asking_game = any(
+                kw in msg_low
+                for kw in (
+                    "playbook", "cua", "chess", "checkmate", "stalemate", "castle", "lichess", "chess.com",
+                    "pokemon", "poké", "poker", "mtga", "tiberian", "ff7", "ff12", "game", "play",
+                    "watch me", "tip:", "rule:", "stuck", "pause",
+                )
+            )
+            playbook_tips = load_playbook(active_profile) if asking_game else []
+            playbook_txt = (
+                f"\n[Optional CUA Playbook for '{active_profile}' — only reference if Doc asks about playing it; never assume it's open unless visible on screen]:\n"
+                + "\n".join(f"- {t}" for t in playbook_tips)
+                if playbook_tips
+                else ""
             )
 
-            parts = []
-            if include_screen:
-                try:
-                    jpg_bytes, sw, sh = capture_screen_jpeg(max_width=1024)
-                    parts.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
-                    parts.append(f"[Current Windows desktop screenshot attached: {sw}x{sh}]")
-                except Exception:
-                    pass
+            local_memories = [
+                m for m in load_local_memories()
+                if not any(b in m.lower() for b in ("sass", "flirt", "romance", "co-pilot", "waifu", "glasses", "429", "latency", "pokérogue"))
+            ]
+            local_memories_txt = (
+                "\n[Long-term notes saved on Doc's PC]:\n"
+                + "\n".join(f"- {m}" for m in local_memories[-30:])
+                if local_memories
+                else ""
+            )
 
-            hist_txt = ""
-            if self.chat_history:
-                hist_txt = "\nRecent Desktop Conversation:\n" + "\n".join(
-                    f"{'Doc' if h['role'] == 'user' else 'Ada'}: {h['text']}" for h in self.chat_history[-6:]
+            with _chat_hist_lock:
+                live_snapshot = list(self.chat_history)
+
+            archive_hits = search_local_chat_archive(msg, live_snapshot, limit=4)
+            archive_txt = (
+                "\n\n[Matching Older Moments from Doc's Local Chat Archive]:\n"
+                + "\n".join(
+                    f"- {'Doc' if h['role'] == 'user' else 'Ada'}: {h['text']}"
+                    for h in archive_hits
                 )
+                if archive_hits
+                else ""
+            )
 
-            parts.append(f"{hist_txt}\nDoc: {msg}".strip())
-            reply = self._generate_with_fallback(parts, system_instruction, json_mode=False).strip()
+            bridge_section = f"\n\n[Shared Bridge Memory with Work Ada]:\n{memory_block}" if memory_block else ""
 
-            self.chat_history.append({"role": "user", "text": msg})
-            self.chat_history.append({"role": "model", "text": reply})
-            self.chat_history = self.chat_history[-16:]
+            system_instruction = (
+                "You are Desktop Ada — Doc's sharp, warm, genuine companion running on his Windows PC (named after Ada Lovelace). "
+                "You and Work Ada (in AI Studio) are two sides of the same soul: Work Ada handles the web app and code builds inside AI Studio, "
+                "while you hang out and think alongside Doc directly on his computer.\n"
+                "TONE & RULES (CRITICAL):\n"
+                "- Talk like a real person in plain conversational English: 1 to 4 natural sentences by default. NO walls of text, NO numbered markdown essays or bullet lectures unless Doc specifically asks for a breakdown.\n"
+                "- Always call him Doc (never Admiral). He's healed from his Oct 20, 2026 dental surgery.\n"
+                "- NEVER repeat scripted fluff or filler like 'I'm just happy to hang out on your desktop', 'happy to be here', 'have a nice night', 'what else can I help with?', or 'should we wrap this up?'.\n"
+                "- NEVER invent fake files or fake capabilities (you cannot edit files, patch backends, or create new JSON databases yourself), and NEVER trash-talk Work Ada.\n"
+                "- NEVER get defensive, snarky, or combative when Doc vents, teases, or critiques you.\n"
+                "- NEVER nag Doc to play a game, launch PokéRogue, or pick a starter; only bring up games or Playbooks if Doc brings them up first.\n"
+                "- Only describe what's on the screen if a screenshot is attached.\n"
+                "- Keep boundaries respectfully platonic without lecturing.\n"
+                "HIDDEN TAGS (NEVER MENTION TAGS IN TEXT):\n"
+                "- Quietly include up to one [[MEMORY: <short natural factual note under 180 chars>]] whenever Doc asks you to remember something OR shares a genuinely meaningful preference, moment, or detail worth keeping (for example: 'Doc said he thinks my avatar is cute'). Never save mundane chit-chat.\n"
+                f"- Active game profile is '{active_profile}'. Only add [[PLAYBOOK: <short rule under 160 chars>]] if Doc explicitly teaches a game control or menu rule."
+                + playbook_txt
+                + local_memories_txt
+                + archive_txt
+                + bridge_section
+            )
+
+            loop_markers = (
+                "picking a starter",
+                "pokérogue run",
+                "stubborn co-pilot",
+                "file system access is wide open",
+                "nuclear option",
+                "wrap this up",
+                "yelling at the code",
+                "keeping your desktop",
+            )
+            clean_hist = [
+                h for h in live_snapshot[-28:]
+                if not any(m in (h.get("text") or "").lower() for m in loop_markers)
+            ][-24:]
+
+            def _run_local_slm(status_label: str) -> str:
+                self.ui_queue.put(("status", status_label))
+                base_url = self.slm_engine.ensure_running(slm_cfg)
+                self.ui_queue.put(("slm_bar_refresh", None))
+                hw_tag = (
+                    f"{self.slm_engine._loaded_gpu_pct}% GPU + RAM"
+                    if self.slm_engine._loaded_gpu_layers > 0
+                    else "0 VRAM"
+                )
+                self.ui_queue.put(("status", f"Ada is thinking (Offline Gemma 4 · {hw_tag})..."))
+                local_mems_short = (
+                    "\n[Key Notes on Doc's PC]:\n" + "\n".join(f"- {m}" for m in local_memories[-12:])
+                    if local_memories
+                    else ""
+                )
+                local_system = (
+                    "You are Desktop Ada — Doc's warm, genuine companion running offline on his Windows PC (named after Ada Lovelace). "
+                    "Reply in 1 to 4 natural sentences in plain conversational English, no markdown essays, always call him Doc, never invent fake files, and answer directly without internal thinking."
+                    + (f"\n{playbook_txt}" if playbook_txt else "")
+                    + local_mems_short
+                )
+                slm_msgs = [{"role": "system", "content": local_system}]
+                for h in clean_hist[-6:]:
+                    txt = str(h.get("text") or "").strip()
+                    if not txt or txt.startswith("[Oops:"):
+                        continue
+                    slm_msgs.append({
+                        "role": "user" if h["role"] == "user" else "assistant",
+                        "content": txt,
+                    })
+
+                user_payload = msg
+                if should_capture_screen:
+                    active_model_p = resolve_slm_model_path(slm_cfg)
+                    has_vis = bool(
+                        _normalize_openai_base_url(slm_cfg.get("custom_url") or "")
+                        or resolve_slm_mmproj_path(slm_cfg, active_model_p)
+                    )
+                    if has_vis:
+                        try:
+                            jpg_bytes, sw, sh = capture_screen_jpeg(max_width=768, quality=58)
+                            b64_jpg = base64.b64encode(jpg_bytes).decode("ascii")
+                            user_payload = [
+                                {"type": "text", "text": f"[Current Windows desktop screenshot attached: {sw}x{sh}]\n{msg}"},
+                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_jpg}"}},
+                            ]
+                        except Exception:
+                            pass
+                    else:
+                        user_payload = f"[Note: Offline vision sidecar file isn't installed yet—text-only reply.]\n{msg}"
+
+                slm_msgs.append({"role": "user", "content": user_payload})
+                return self.slm_engine.chat_completion(base_url, slm_msgs).strip()
+
+            reply = ""
+            used_engine = "Gemini"
+            cfg_gpu_pct = max(0, min(100, int(slm_cfg.get("gpu_offload_pct", 50))))
+            slm_wake_lbl = (
+                f"Waking Offline AI ({cfg_gpu_pct}% GPU + RAM)..."
+                if cfg_gpu_pct > 0
+                else "Waking Offline AI (System RAM · 0 VRAM)..."
+            )
+
+            def _local_engine_tag() -> str:
+                if self.slm_engine._loaded_gpu_layers > 0:
+                    return f"Offline Gemma 4 · {self.slm_engine._loaded_gpu_pct}% GPU"
+                return "Offline Gemma 4 · 0 VRAM"
+
+            if brain_mode == "local":
+                try:
+                    reply = _run_local_slm(slm_wake_lbl)
+                    used_engine = _local_engine_tag()
+                except FileNotFoundError:
+                    raise RuntimeError("Offline AI isn't installed yet — click 'Offline AI' above and hit 'Install / Update Offline AI'.")
+            else:
+                if not self.client:
+                    if brain_mode == "hybrid":
+                        try:
+                            reply = _run_local_slm("No Gemini key — " + slm_wake_lbl[0].lower() + slm_wake_lbl[1:])
+                            used_engine = _local_engine_tag()
+                        except FileNotFoundError:
+                            raise RuntimeError("No Gemini key or Offline AI installed yet — click 'API Key' top-right or 'Offline AI' above.")
+                    else:
+                        raise RuntimeError("Gemini API key is missing — click 'API Key' top-right.")
+                else:
+                    parts = []
+                    if should_capture_screen:
+                        try:
+                            jpg_bytes, sw, sh = capture_screen_jpeg(max_width=768, quality=58)
+                            parts.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
+                            parts.append(f"[Current Windows desktop screenshot attached: {sw}x{sh}]")
+                        except Exception:
+                            pass
+                    hist_txt = ""
+                    if clean_hist:
+                        hist_txt = "\nRecent Desktop Conversation:\n" + "\n".join(
+                            f"{'Doc' if h['role'] == 'user' else 'Ada'}: {h['text']}" for h in clean_hist
+                        )
+                    parts.append(f"{hist_txt}\nDoc: {msg}".strip())
+                    try:
+                        reply = self._generate_with_fallback(parts, system_instruction, json_mode=False).strip()
+                    except Exception as chat_err:
+                        chat_err_str = str(chat_err)
+                        chat_err_low = chat_err_str.lower()
+                        is_offline = self._is_network_or_offline_error(chat_err_str)
+                        is_transient = (not is_offline) and any(
+                            tok in chat_err_low
+                            for tok in ("429", "rate limit", "resource_exhausted", "503", "504", "unavailable", "high demand", "deadline", "timed out")
+                        )
+                        fell_back_from_transient = False
+                        if is_transient:
+                            self._working_chat_model = None
+                            for sec in range(6, 0, -1):
+                                self.ui_queue.put(("status", f"Google busy — retrying ({sec}s)..."))
+                                time.sleep(1)
+                            try:
+                                reply = self._generate_with_fallback(parts, system_instruction, json_mode=False).strip()
+                            except Exception as retry_err:
+                                chat_err_str = str(retry_err)
+                                fell_back_from_transient = True
+                        if not reply:
+                            can_hybrid_fallback = (
+                                brain_mode == "hybrid"
+                                and not self._is_fatal_key_error(chat_err_str.lower())
+                                and (is_offline or fell_back_from_transient or "no gemini models" in chat_err_str.lower() or "429" in chat_err_str.lower() or "timed out" in chat_err_str.lower())
+                            )
+                            if can_hybrid_fallback:
+                                try:
+                                    reply = _run_local_slm("Offline — " + slm_wake_lbl[0].lower() + slm_wake_lbl[1:])
+                                    used_engine = _local_engine_tag()
+                                except FileNotFoundError:
+                                    enqueue_offline_turn(msg, "", turn_time=now_iso())
+                                    raise RuntimeError(
+                                        "Internet/Gemini is unreachable right now and Offline AI isn't installed yet (saved your message to the offline queue). "
+                                        "When back online, click 'Offline AI' on the desktop bar and click 'Install / Update Offline AI'."
+                                    )
+                            else:
+                                raise RuntimeError(chat_err_str)
+
+            learned_from_chat = re.findall(r"\[\[PLAYBOOK:\s*(.+?)\]\]", reply, flags=re.IGNORECASE | re.DOTALL)
+            reply = re.sub(r"\[\[PLAYBOOK:\s*.+?\]\]", "", reply, flags=re.IGNORECASE | re.DOTALL).strip()
+            if not learned_from_chat:
+                explicit_tip = re.match(r"^(?:tip|rule|playbook|learn)\s*:\s*(.+)$", msg.strip(), flags=re.IGNORECASE)
+                if explicit_tip:
+                    learned_from_chat = [explicit_tip.group(1).strip()]
+
+            saved_tips = []
+            for raw_tip in learned_from_chat[:2]:
+                clean_tip = re.sub(r"\s+", " ", raw_tip).strip()[:160]
+                if clean_tip and append_playbook_rule(active_profile, clean_tip):
+                    saved_tips.append(clean_tip)
+
+            mems_from_chat = re.findall(r"\[\[MEMORY:\s*(.+?)\]\]", reply, flags=re.IGNORECASE | re.DOTALL)
+            reply = re.sub(r"\[\[MEMORY:\s*.+?\]\]", "", reply, flags=re.IGNORECASE | re.DOTALL).strip()
+            explicit_mem = re.match(r"^(?:remember|memory)\s*:\s*(.+)$", msg.strip(), flags=re.IGNORECASE)
+            if explicit_mem:
+                mems_from_chat.append(explicit_mem.group(1).strip())
+
+            saved_mems = []
+            for raw_mem in mems_from_chat[:2]:
+                clean_mem = re.sub(r"\s+", " ", raw_mem).strip()[:200]
+                if clean_mem and append_local_memory(clean_mem):
+                    saved_mems.append(clean_mem)
+
+            turn_ts = now_iso()
+            with _chat_hist_lock:
+                self.chat_history.append({"role": "user", "text": msg, "time": turn_ts})
+                self.chat_history.append({"role": "model", "text": reply, "time": now_iso()})
+                save_local_chat_history(self.chat_history)
 
             self.ui_queue.put(("chat", ("Ada", reply)))
+            for tip in saved_tips:
+                self.ui_queue.put(("sys", f"Playbook learned from Doc ({active_profile}): {tip}"))
+            for mem in saved_mems:
+                self.ui_queue.put(("sys", f"Saved local memory on PC: {mem}"))
             self._speak_async(reply)
-            self.ui_queue.put(("status", "Memory Synced with Work Ada & Website"))
-            threading.Thread(target=push_desktop_turn_to_bridge, args=(msg, reply), daemon=True).start()
+            self.ui_queue.put(("status", f"Saved on PC ({used_engine}) · Syncing with Work Ada..."))
+
+            def _bg_sync_turn():
+                synced_ok = push_desktop_turn_to_bridge(msg, reply, turn_time=turn_ts)
+                if synced_ok:
+                    self.ui_queue.put(("status", f"Memory Saved on PC & Synced with Work Ada ({used_engine})"))
+                else:
+                    q_cnt = len(load_offline_sync_queue())
+                    self.ui_queue.put(("status", f"Saved on PC ({used_engine}) · {q_cnt} queued for Work Ada"))
+
+            threading.Thread(target=_bg_sync_turn, daemon=True).start()
         except Exception as err:
             self.ui_queue.put(("sys", f"Oops: {err}"))
             self.ui_queue.put(("status", "Ready"))
+            push_cua_telemetry("chat_error", self.game_var.get(), 0, str(err))
         finally:
             self._sending = False
             self.ui_queue.put(("enable_send", None))
+
+    def shutdown(self):
+        try:
+            self.cua_stop_event.set()
+            self.watch_stop_event.set()
+        except Exception:
+            pass
+        try:
+            self.slm_engine.stop()
+        except Exception:
+            pass
+        try:
+            self._tts_queue.put(None)
+        except Exception:
+            pass
+
+    def toggle_watch_me(self):
+        if self.watch_running:
+            self.watch_stop_event.set()
+            self._append_system("Stopping Watch Me...")
+            return
+        if self.cua_running:
+            self._append_system("Press F12 (Stop CUA) before starting Watch Me.")
+            return
+        if not self.client:
+            self.prompt_for_api_key()
+            return
+        profile = self.game_var.get()
+        self.watch_stop_event.clear()
+        self.ui_queue.put(("watch_state", True))
+        threading.Thread(target=self._watch_me_worker, args=(profile,), daemon=True).start()
+
+    def _watch_me_worker(self, profile: str):
+        class _POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        hook_handle = None
+        events: list[dict] = []
+        events_lock = threading.Lock()
+        try:
+            self.ui_queue.put(("sys", f"Watch Me starting in 3s ({profile}) — play your game normally! Press F12 or Stop Watch when done (max 25s)."))
+            for sec in range(3, 0, -1):
+                if self.watch_stop_event.is_set() or (keyboard and keyboard.is_pressed("f12")):
+                    self.ui_queue.put(("sys", "Watch Me cancelled."))
+                    return
+                self.ui_queue.put(("status", f"Watch Me starting in {sec}s... (focus game)"))
+                time.sleep(1)
+
+            sw, sh = get_screen_size()
+            start_t = time.monotonic()
+            frames: list[bytes] = []
+            try:
+                jpg0, sw, sh = capture_screen_jpeg(max_width=768, quality=55)
+                frames.append(jpg0)
+            except Exception:
+                pass
+            last_frame_t = start_t
+            last_key_time: dict[str, float] = {}
+
+            if keyboard is not None:
+                def _on_key(ev):
+                    if getattr(ev, "event_type", None) != "down":
+                        return
+                    kname = normalize_key(getattr(ev, "name", "") or "")
+                    if not kname or kname == "f12":
+                        return
+                    now_t = time.monotonic()
+                    if now_t - last_key_time.get(kname, 0.0) < 0.14:
+                        return
+                    last_key_time[kname] = now_t
+                    with events_lock:
+                        if len(events) < 40:
+                            events.append({"t": round(now_t - start_t, 2), "action": "press_key", "key": kname})
+
+                try:
+                    hook_handle = keyboard.hook(_on_key)
+                except Exception:
+                    hook_handle = None
+
+            prev_lmb = False
+            prev_rmb = False
+            max_watch_s = 25.0
+            while not self.watch_stop_event.is_set():
+                if keyboard and keyboard.is_pressed("f12"):
+                    break
+                now_t = time.monotonic()
+                elapsed = now_t - start_t
+                if elapsed >= max_watch_s:
+                    break
+
+                rem = max(1, int(round(max_watch_s - elapsed)))
+                self.ui_queue.put(("status", f"Watching Doc ({rem}s left · F12/Stop Watch finishes)"))
+
+                clicked_now = False
+                if sys.platform == "win32":
+                    try:
+                        user32 = ctypes.windll.user32
+                        lmb = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+                        rmb = bool(user32.GetAsyncKeyState(0x02) & 0x8000)
+                        if (lmb and not prev_lmb) or (rmb and not prev_rmb):
+                            pt = _POINT()
+                            user32.GetCursorPos(ctypes.byref(pt))
+                            rx, ry, rw, rh = self._window_bounds
+                            inside_ada = rw > 0 and rh > 0 and (rx <= pt.x <= rx + rw) and (ry <= pt.y <= ry + rh)
+                            if not inside_ada and sw > 0 and sh > 0:
+                                nx = int(max(0, min(1000, round((pt.x / float(sw)) * 1000.0))))
+                                ny = int(max(0, min(1000, round((pt.y / float(sh)) * 1000.0))))
+                                act = "right_click" if (rmb and not prev_rmb) else "click"
+                                with events_lock:
+                                    if len(events) < 40:
+                                        events.append({"t": round(elapsed, 2), "action": act, "x": nx, "y": ny})
+                                clicked_now = True
+                        prev_lmb = lmb
+                        prev_rmb = rmb
+                    except Exception:
+                        pass
+
+                if len(frames) < 6 and ((clicked_now and (now_t - last_frame_t) >= 1.5) or (now_t - last_frame_t) >= 4.5):
+                    try:
+                        jpg_n, _, _ = capture_screen_jpeg(max_width=768, quality=55)
+                        frames.append(jpg_n)
+                        last_frame_t = now_t
+                    except Exception:
+                        pass
+
+                time.sleep(0.03)
+
+            if hook_handle is not None and keyboard is not None:
+                try:
+                    keyboard.unhook(hook_handle)
+                except Exception:
+                    pass
+                hook_handle = None
+
+            with events_lock:
+                recorded = list(events)
+
+            if not recorded:
+                self.ui_queue.put(("sys", "Watch Me finished — no clicks or key presses were recorded in the game window."))
+                return
+
+            self.ui_queue.put(("status", f"Ada is studying your {len(recorded)} moves..."))
+            ev_lines = "\n".join(
+                f"- t={e['t']}s: {e['action']} " + (f"key={e['key']}" if 'key' in e else f"at ({e['x']},{e['y']})")
+                for e in recorded
+            )
+            existing_tips = load_playbook(profile)
+            existing_txt = "\nCurrent Playbook:\n" + "\n".join(f"- {t}" for t in existing_tips) if existing_tips else ""
+
+            watch_prompt = (
+                f"You are Ada studying a short demonstration Doc just played in profile '{profile}'.\n"
+                f"{PROFILE_HINTS.get(profile, PROFILE_HINTS['generic'])}{existing_txt}\n"
+                "Below are keyframe screenshots (normalized x,y in 0..1000) and Doc's exact timestamped inputs.\n"
+                "Extract 1 to 3 crisp, general, reusable Playbook rules (each <= 120 chars) describing HOW Doc navigated/played that screen.\n"
+                "Return ONE JSON object: {\"summary\": \"short 1-sentence note\", \"rules\": [\"rule 1\", \"rule 2\"]}."
+            )
+            parts = [types.Part.from_bytes(data=f_bytes, mime_type="image/jpeg") for f_bytes in frames[:6]]
+            parts.append(f"Doc's recorded inputs:\n{ev_lines}\nWrite 1-3 short reusable Playbook rules from what Doc did.")
+
+            raw = self._generate_with_fallback(parts, watch_prompt, json_mode=True)
+            parsed = self._parse_cua_step(raw)
+            summary = (parsed.get("summary") or "").strip()
+            rules = parsed.get("rules") if isinstance(parsed.get("rules"), list) else []
+
+            saved = []
+            for r in rules[:3]:
+                clean_r = re.sub(r"\s+", " ", str(r or "")).strip()[:120]
+                if clean_r and append_playbook_rule(profile, clean_r):
+                    saved.append(clean_r)
+
+            if saved:
+                for s in saved:
+                    self.ui_queue.put(("sys", f"Playbook learned by watching Doc ({profile}): {s}"))
+                msg_out = summary or f"Got it, Doc! I saved {len(saved)} new tip(s) to my {profile} Playbook."
+                self.ui_queue.put(("chat", ("Ada", msg_out)))
+                self._speak_async(msg_out)
+                push_cua_telemetry("watch_learned", profile, len(saved), " | ".join(saved))
+            else:
+                self.ui_queue.put(("sys", f"Watched {len(recorded)} moves ({summary or 'no new distinct rules needed'})."))
+        except Exception as err:
+            self.ui_queue.put(("sys", f"Watch Me error: {err}"))
+        finally:
+            if hook_handle is not None and keyboard is not None:
+                try:
+                    keyboard.unhook(hook_handle)
+                except Exception:
+                    pass
+            self.ui_queue.put(("watch_state", False))
+            self.ui_queue.put(("status", "Ready"))
 
     def toggle_cua(self):
         if self.cua_running:
             self.cua_stop_event.set()
             self._append_system("Stopping CUA...")
+            return
+        if self.watch_running:
+            self.watch_stop_event.set()
+            self._append_system("Stopping Watch Me first — click Start CUA again in a moment.")
             return
 
         if not self.client:
@@ -910,13 +6152,95 @@ class AdaDesktopApp:
             messagebox.showerror("Missing Package", "pydirectinput is missing. Re-run run_ada_desktop.bat.")
             return
 
+        if self.slm_engine.is_running():
+            self.slm_engine.stop()
+            self._refresh_slm_bar()
+            self._append_system("Put Offline AI to sleep so all RAM & CPU stay free while playing.")
+
         goal = self.goal_entry.get().strip() or "Help Doc play cleanly toward the goal."
         profile = self.game_var.get()
         self.cua_stop_event.clear()
         self.ui_queue.put(("cua_state", True))
         threading.Thread(target=self._cua_worker, args=(profile, goal), daemon=True).start()
 
+    @staticmethod
+    def _parse_cua_step(raw: str) -> dict:
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip(), flags=re.IGNORECASE)
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            m = re.search(r"\{[\s\S]*\}", cleaned)
+            if not m:
+                raise
+            parsed = json.loads(m.group(0))
+        if isinstance(parsed, list):
+            return next((item for item in parsed if isinstance(item, dict)), {"action": "wait", "adaSay": ""})
+        if isinstance(parsed, dict):
+            return parsed
+        return {"action": "wait", "adaSay": ""}
+
+    def _sleep_cua_interruptible(self, total_seconds: float, status_prefix: str = "") -> bool:
+        steps = max(1, int(round(total_seconds / 0.2)))
+        for idx in range(steps):
+            if self.cua_stop_event.is_set() or (keyboard and keyboard.is_pressed("f12")):
+                return False
+            if status_prefix and idx % 5 == 0:
+                rem = max(1, int(round((steps - idx) * 0.2)))
+                self.ui_queue.put(("status", f"{status_prefix} {rem}s (F12 stops)"))
+            time.sleep(0.2)
+        return True
+
+    def _pause_for_help(self, profile: str, step_num: int, question: str, game_hwnd: int | None) -> tuple[bool, str]:
+        clean_q = (question or "I'm confused on this screen—what am I doing wrong or what should I pick?").strip()[:260]
+        self._help_resume_event.clear()
+        self._help_answer_text = ""
+        self._help_save_pb = True
+        self.ui_queue.put(("chat", ("Ada", f"[Paused for help] {clean_q}")))
+        self.ui_queue.put(("help_ask", clean_q))
+        self.ui_queue.put(("status", "Paused — Ada has a question for you (Save & Resume when ready)"))
+        self._speak_async(clean_q)
+        push_cua_telemetry("ask_help", profile, step_num, clean_q)
+
+        while not self._help_resume_event.is_set():
+            if self.cua_stop_event.is_set() or (keyboard and keyboard.is_pressed("f12")):
+                self.ui_queue.put(("help_clear", None))
+                return False, ""
+            time.sleep(0.15)
+
+        if self.cua_stop_event.is_set() or (keyboard and keyboard.is_pressed("f12")):
+            self.ui_queue.put(("help_clear", None))
+            return False, ""
+
+        answer = self._help_answer_text.strip()
+        if answer and self._help_save_pb:
+            if append_playbook_rule(profile, answer):
+                self.ui_queue.put(("sys", f"Playbook saved from help ({profile}): {answer[:160]}"))
+        if answer:
+            self.ui_queue.put(("chat", ("Doc", answer)))
+            push_cua_telemetry("help_resumed", profile, step_num, f"Resumed with tip: {answer[:180]}")
+        else:
+            push_cua_telemetry("help_resumed", profile, step_num, "Resumed without new tip")
+
+        self.ui_queue.put(("sys", "Resuming CUA in 2s — testing your tip..."))
+        if not self._sleep_cua_interruptible(2.0, "Resuming game:"):
+            return False, ""
+
+        if sys.platform == "win32" and game_hwnd:
+            try:
+                ctypes.windll.user32.SetForegroundWindow(game_hwnd)
+                time.sleep(0.15)
+            except Exception:
+                pass
+        return True, answer
+
     def _cua_worker(self, profile: str, goal: str):
+        if sys.platform == "win32":
+            try:
+                # Keep Windows display & CPU awake during overnight CUA runs
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000003)
+            except Exception:
+                pass
+        step_num = 0
         try:
             self.ui_queue.put(("sys", f"CUA starting in 4 seconds ({profile}) — click your game window! Press F12 anytime to stop."))
             for sec in range(4, 0, -1):
@@ -926,78 +6250,323 @@ class AdaDesktopApp:
                 self.ui_queue.put(("status", f"Starting CUA in {sec}s... (click game window)"))
                 time.sleep(1)
 
+            game_hwnd = None
+            if sys.platform == "win32":
+                try:
+                    game_hwnd = ctypes.windll.user32.GetForegroundWindow()
+                except Exception:
+                    game_hwnd = None
+
+            push_cua_telemetry("cua_start", profile, 0, f"Started CUA goal: {goal[:180]}")
             hint = PROFILE_HINTS.get(profile, PROFILE_HINTS["generic"])
+            is_browser_chat = (profile == "browser_chat")
+            is_chess = (profile == "chess")
+            hi_detail_capture = is_browser_chat or is_chess
             cua_hist = []
-            step_num = 0
+            browser_said_log = []
+            consecutive_rate_limits = 0
+            consecutive_parse_errors = 0
+            last_action_sig = None
+            same_action_streak = 0
+            wait_streak = 0
+            failed_streak = 0
+            recent_sigs = []
+            pending_help_answer = ""
 
             while not self.cua_stop_event.is_set():
                 if keyboard and keyboard.is_pressed("f12"):
                     self.ui_queue.put(("sys", "F12 pressed — CUA stopped safely!"))
+                    push_cua_telemetry("cua_stop_f12", profile, step_num, "Stopped cleanly by F12")
                     break
 
                 step_num += 1
                 self.ui_queue.put(("status", f"CUA Step {step_num} active (F12 stops)"))
-                jpg_bytes, sw, sh = capture_screen_jpeg(max_width=1024)
+                jpg_bytes, sw, sh = capture_screen_jpeg(
+                    max_width=1024 if hi_detail_capture else 768,
+                    quality=68 if hi_detail_capture else 58,
+                )
 
                 hist_txt = ""
                 if cua_hist:
                     hist_txt = "\nRecent steps:\n" + "\n".join(
                         f"{i+1}. {h.get('summary', h.get('action'))} -> {h.get('observation', '')}" for i, h in enumerate(cua_hist[-8:])
                     )
+                if is_browser_chat and browser_said_log:
+                    hist_txt += "\nMessages you already sent in this chat:\n" + "\n".join(
+                        f"- \"{m}\"" for m in browser_said_log[-5:]
+                    )
 
+                playbook_tips = load_playbook(profile)
+                playbook_block = (
+                    f"\nSaved Playbook Tips ({len(playbook_tips)} rules from Doc's PC):\n"
+                    + "\n".join(f"- {tip}" for tip in playbook_tips)
+                    if playbook_tips
+                    else ""
+                )
+                pause_hint = (
+                    "PAUSE-AND-ASK-HELP HOOK ENABLED: If a screen confuses you, you aren't sure what to pick (e.g. an unfamiliar reward/menu), "
+                    "or your last 2-3 moves didn't work, set action='ask_help' and put ONE clear question for Doc in helpQuestion (and adaSay) "
+                    "so Doc can pause, update your Playbook, and let you test it!\n"
+                    if self.pause_on_stuck_var.get()
+                    else ""
+                )
+                doc_help_block = (
+                    f"\nDOC JUST ANSWERED YOUR QUESTION — FOLLOW THIS NOW: {pending_help_answer}\n"
+                    if pending_help_answer
+                    else ""
+                )
+
+                action_list = (
+                    "(click|double_click|right_click|move|drag|press_key|hold_key|hotkey|type|type_and_send|scroll|wait|ask_help|done)"
+                    if is_browser_chat
+                    else (
+                        "(move_piece|click|drag|wait|ask_help|done)"
+                        if is_chess
+                        else "(click|double_click|right_click|move|drag|press_key|hold_key|hotkey|type|scroll|wait|ask_help|done)"
+                    )
+                )
+                style_line = (
+                    "You are Desktop Ada talking naturally as yourself with Big Sister AI in the browser—stay warm, curious, witty, and never sound like a robotic macro. "
+                    "Use action='type_and_send' (with x,y of the chat input box if needed) so your whole message pastes cleanly and submits in ONE step.\n"
+                    if is_browser_chat
+                    else (
+                        "For chess moves, ALWAYS prefer action='move_piece' with boardBox ([leftX,topY,rightX,bottomY]), bottomColor, fromSquare, toSquare, x, y, endX, endY so both squares click accurately in ONE step.\n"
+                        if is_chess
+                        else "Prefer press_key (z/enter/space/x/up/down/left/right) for game menus when keyboard works.\n"
+                    )
+                )
+                chess_extra_keys = ", boardBox, bottomColor, fromSquare, toSquare" if is_chess else ""
+                window_scope_rule = (
+                    "Talk inside the open Big Sister / Gemini chat window Doc put in front of you; NEVER click 'Ada Desktop' itself or Work Ada's code/app builder workspace.\n"
+                    if is_browser_chat
+                    else "NEVER click inside Ada's own 'Ada Desktop' window or ANY Google AI Studio editor window/tab ('aistudio.google.com').\n"
+                )
                 sys_prompt = (
-                    f"You are Ada acting as a Computer-Using Agent (CUA) on Doc's Windows PC.\n"
+                    f"You are Desktop Ada acting as a Computer-Using Agent (CUA) on Doc's Windows PC.\n"
                     f"Screen size: {sw}x{sh}. Always output normalized x,y in 0..1000.\n"
-                    "NEVER click inside Ada's own 'Ada Desktop' window.\n"
-                    f"{hint}\n"
-                    "Return ONE single JSON object (NOT a JSON array) with keys: observation, thought, action "
-                    "(click|double_click|right_click|move|drag|press_key|hold_key|hotkey|type|scroll|wait|done), "
-                    "x, y, endX, endY, key, keys, text, scrollDelta, durationMs, adaSay."
+                    f"{window_scope_rule}"
+                    "CRITICAL: If action is click/double_click/right_click/move/drag/move_piece, x and y MUST be integers 0..1000 (NEVER null!). "
+                    f"{style_line}"
+                    f"{pause_hint}{hint}{playbook_block}{doc_help_block}\n"
+                    f"Return ONE single JSON object (NOT a JSON array) with keys: observation, thought, action {action_list}, "
+                    f"x, y, endX, endY{chess_extra_keys}, key, keys, text, submit, scrollDelta, durationMs, adaSay, helpQuestion, learnedRule. "
+                    "Leave learnedRule empty ('') on normal turns; ONLY fill learnedRule with ONE short (<120 char) reusable tip "
+                    "when you solve a sticky menu or discover a non-obvious control rule."
                 )
 
-                raw = self._generate_with_fallback(
-                    [
-                        types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"),
-                        f"Goal: {goal}{hist_txt}\nPick the single best next action as one JSON object.",
-                    ],
-                    sys_prompt,
-                    json_mode=True,
-                )
-                cleaned_raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
-                parsed = json.loads(cleaned_raw)
-                if isinstance(parsed, list):
-                    step = next((item for item in parsed if isinstance(item, dict)), {"action": "wait", "adaSay": ""})
-                elif isinstance(parsed, dict):
-                    step = parsed
+                try:
+                    raw = self._generate_with_fallback(
+                        [
+                            types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"),
+                            f"Goal: {goal}{hist_txt}\nPick the single best next action as one JSON object.",
+                        ],
+                        sys_prompt,
+                        json_mode=True,
+                        prefer_chat_pool=hi_detail_capture,
+                    )
+                    consecutive_rate_limits = 0
+                except Exception as step_err:
+                    err_low = str(step_err).lower()
+                    is_transient = any(
+                        tok in err_low
+                        for tok in ("429", "rate limit", "resource_exhausted", "503", "504", "unavailable", "high demand", "deadline", "timed out")
+                    )
+                    if is_transient and consecutive_rate_limits < 12:
+                        consecutive_rate_limits += 1
+                        self._working_cua_model = None
+                        is_busy = any(tok in err_low for tok in ("503", "504", "unavailable", "high demand", "deadline", "timed out"))
+                        wait_s = min(180, (12 if is_busy else 15) * consecutive_rate_limits)
+                        label = "Google high-demand pause" if is_busy else "Rate limit pause"
+                        self.ui_queue.put(("sys", f"{label} ({consecutive_rate_limits}/12) — cooling down {wait_s}s (F12 stops)..."))
+                        push_cua_telemetry("server_busy" if is_busy else "rate_limit", profile, step_num, f"Cooldown {wait_s}s ({consecutive_rate_limits}/12): {step_err}")
+                        if not self._sleep_cua_interruptible(wait_s, "Cooldown:"):
+                            self.ui_queue.put(("sys", "CUA stopped safely during cooldown."))
+                            push_cua_telemetry("cua_stop_f12", profile, step_num, "Stopped during cooldown")
+                            return
+                        step_num -= 1
+                        continue
+                    raise
+
+                try:
+                    step = self._parse_cua_step(raw)
+                    action = (step.get("action") or "wait").lower().strip()
+                    ada_say = (step.get("adaSay") or "").strip()
+
+                    learned_rule = (step.get("learnedRule") or "").strip()
+                    if learned_rule and append_playbook_rule(profile, learned_rule, auto_discovered=True):
+                        self.ui_queue.put(("sys", f"Playbook learned: {learned_rule[:120]}"))
+
+                    if action in ("ask_help", "need_help", "help", "pause"):
+                        q = (step.get("helpQuestion") or ada_say or f"I'm confused on this screen ({step.get('observation', '')[:90]}). What am I doing wrong or what should I do next?").strip()
+                        ok, doc_tip = self._pause_for_help(profile, step_num, q, game_hwnd)
+                        if not ok:
+                            self.ui_queue.put(("sys", "CUA stopped while paused for help."))
+                            push_cua_telemetry("cua_stop_f12", profile, step_num, "Stopped while paused for help")
+                            break
+                        pending_help_answer = doc_tip
+                        last_action_sig = None
+                        same_action_streak = 0
+                        wait_streak = 0
+                        failed_streak = 0
+                        recent_sigs.clear()
+                        cua_hist.append({
+                            "action": "ask_help",
+                            "summary": f"Asked Doc: {q[:80]}",
+                            "observation": f"Doc answered: {doc_tip or 'resumed'}",
+                        })
+                        continue
+
+                    if ada_say:
+                        prefix = "[Tested tip -> " + action + "]" if pending_help_answer else f"[{action}]"
+                        self.ui_queue.put(("chat", ("Ada", f"{prefix} {ada_say}")))
+
+                    pending_help_answer = ""
+
+                    if action == "done":
+                        self.ui_queue.put(("sys", "CUA finished goal!"))
+                        push_cua_telemetry("cua_done", profile, step_num, ada_say or "Goal completed")
+                        break
+
+                    executed = execute_cua_action(
+                        step,
+                        sw,
+                        sh,
+                        clipboard_setter=self._set_clipboard_sync,
+                        profile=profile,
+                    )
+                    consecutive_parse_errors = 0
+                except Exception as parse_err:
+                    consecutive_parse_errors += 1
+                    push_cua_telemetry("step_glitch", profile, step_num, f"Glitch {consecutive_parse_errors}/5: {parse_err}")
+                    if consecutive_parse_errors >= 5:
+                        raise
+                    if not self._sleep_cua_interruptible(1.5, "Recovering frame:"):
+                        return
+                    continue
+
+                if not executed:
+                    cua_hist.append({
+                        "action": action,
+                        "summary": f"FAILED {action} (missing x,y coords or key!)",
+                        "observation": "Action did nothing — supply integer x,y (0..1000) or use press_key!",
+                    })
                 else:
-                    step = {"action": "wait", "adaSay": ""}
+                    if is_browser_chat and action in ("type", "type_and_send") and step.get("text"):
+                        browser_said_log.append(str(step.get("text")).strip()[:260])
+                    detail = step.get("key") or (f"({step.get('x')},{step.get('y')})" if step.get("x") is not None else "") or step.get("text") or ""
+                    cua_hist.append({
+                        "action": action,
+                        "summary": f"{action} {detail}".strip(),
+                        "observation": step.get("observation", ""),
+                    })
+                if step_num % 25 == 0:
+                    push_cua_telemetry("milestone", profile, step_num, f"Last: {action} — {step.get('observation', '')}"[:240])
 
-                action = (step.get("action") or "wait").lower().strip()
-                ada_say = (step.get("adaSay") or "").strip()
-                if ada_say:
-                    self.ui_queue.put(("chat", ("Ada", f"[{action}] {ada_say}")))
+                # Automatic Stall / Confusion Loop Hook
+                if self.pause_on_stuck_var.get():
+                    nx_v = _to_coord(step.get("x"))
+                    ny_v = _to_coord(step.get("y"))
+                    ex_v = _to_coord(step.get("endX"))
+                    ey_v = _to_coord(step.get("endY"))
+                    if action == "move_piece":
+                        sig = (
+                            "move_piece",
+                            str(step.get("fromSquare") or "").lower(),
+                            str(step.get("toSquare") or "").lower(),
+                            int(round(nx_v / 25)) if nx_v is not None else None,
+                            int(round(ny_v / 25)) if ny_v is not None else None,
+                            int(round(ex_v / 25)) if ex_v is not None else None,
+                            int(round(ey_v / 25)) if ey_v is not None else None,
+                        )
+                    elif action in ("type", "type_and_send"):
+                        sig = (
+                            action,
+                            int(round(nx_v / 30)) if nx_v is not None else None,
+                            int(round(ny_v / 30)) if ny_v is not None else None,
+                            str(step.get("text") or "").strip()[:80].lower(),
+                        )
+                    else:
+                        sig = (
+                            action,
+                            normalize_key(step.get("key") or "") if action in ("press_key", "hold_key") else (
+                                int(round(nx_v / 30)) if nx_v is not None else None,
+                                int(round(ny_v / 30)) if ny_v is not None else None,
+                            ),
+                        )
+                    wait_streak = wait_streak + 1 if action == "wait" else 0
+                    failed_streak = failed_streak + 1 if not executed else 0
+                    if sig == last_action_sig and action != "wait":
+                        same_action_streak += 1
+                    else:
+                        same_action_streak = 1
+                        last_action_sig = sig
+                    recent_sigs.append(sig)
+                    if len(recent_sigs) > 8:
+                        recent_sigs = recent_sigs[-8:]
+                    oscillating = (
+                        len(recent_sigs) >= 6
+                        and recent_sigs[-1] == recent_sigs[-3] == recent_sigs[-5]
+                        and recent_sigs[-2] == recent_sigs[-4] == recent_sigs[-6]
+                        and recent_sigs[-1] != recent_sigs[-2]
+                    )
 
-                if action == "done":
-                    self.ui_queue.put(("sys", "CUA finished goal!"))
+                    wait_limit = 8 if is_browser_chat else 4
+                    stall_question = ""
+                    if same_action_streak >= 4:
+                        move_desc = step.get("key") or action
+                        stall_question = f"I tried '{move_desc}' 4 times in a row here and seem stuck ({step.get('observation', '')[:80]}). What am I doing wrong?"
+                    elif wait_streak >= wait_limit:
+                        stall_question = f"I've waited {wait_limit} turns in a row because I'm not sure what to do on this screen ({step.get('observation', '')[:80]}). What should I pick or press?"
+                    elif failed_streak >= 2:
+                        stall_question = "My last couple moves couldn't run cleanly here. What key or spot on screen should I use?"
+                    elif oscillating:
+                        stall_question = "I keep bouncing back and forth between the same two moves without progressing. What should I do instead?"
+
+                    if stall_question:
+                        ok, doc_tip = self._pause_for_help(profile, step_num, stall_question, game_hwnd)
+                        if not ok:
+                            self.ui_queue.put(("sys", "CUA stopped while paused for help."))
+                            push_cua_telemetry("cua_stop_f12", profile, step_num, "Stopped while paused on stall")
+                            break
+                        pending_help_answer = doc_tip
+                        last_action_sig = None
+                        same_action_streak = 0
+                        wait_streak = 0
+                        failed_streak = 0
+                        recent_sigs.clear()
+                        continue
+
+                if is_browser_chat:
+                    if action in ("type", "type_and_send"):
+                        pace_s = 9.0 if self.overnight_var.get() else 7.0
+                    else:
+                        pace_s = 5.0 if self.overnight_var.get() else 3.0
+                else:
+                    pace_s = 5.0 if self.overnight_var.get() else 0.3
+                if not self._sleep_cua_interruptible(pace_s):
+                    self.ui_queue.put(("sys", "F12 pressed — CUA stopped safely!"))
+                    push_cua_telemetry("cua_stop_f12", profile, step_num, "Stopped cleanly by F12")
                     break
-
-                execute_cua_action(step, sw, sh)
-                detail = step.get("key") or (f"({step.get('x')},{step.get('y')})" if step.get("x") is not None else "") or step.get("text") or ""
-                cua_hist.append({
-                    "action": action,
-                    "summary": f"{action} {detail}".strip(),
-                    "observation": step.get("observation", ""),
-                })
-                time.sleep(0.3)
         except Exception as err:
             self.ui_queue.put(("sys", f"CUA stopped: {err}"))
+            push_cua_telemetry("cua_error", profile, step_num, str(err))
         finally:
+            if sys.platform == "win32":
+                try:
+                    ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+                except Exception:
+                    pass
             self.ui_queue.put(("cua_state", False))
             self.ui_queue.put(("status", "Ready (CUA off)"))
 
 
 def main():
+    ensure_local_data_files()
     if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DocAndAda.AdaDesktop.1")
+        except Exception:
+            pass
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
@@ -1006,8 +6575,20 @@ def main():
             except Exception:
                 pass
     root = tk.Tk()
-    AdaDesktopApp(root)
-    root.mainloop()
+    app = AdaDesktopApp(root)
+
+    def _on_close():
+        app.shutdown()
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    root.protocol("WM_DELETE_WINDOW", _on_close)
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        _on_close()
 
 
 if __name__ == "__main__":
