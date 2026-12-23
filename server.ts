@@ -2887,7 +2887,7 @@ app.post("/api/git/push", async (req, res) => {
     const pushOutput = execFileSync(
       "git",
       [...gitAuthArgs, "push", "-u", "origin", "main"],
-      { ...opts, timeout: 45_000 }
+      { ...opts, timeout: 180_000 }
     );
     const lastCommit = execFileSync("git", [...safeArgs, "log", "-1", "--oneline"], opts).trim();
     return res.json({
