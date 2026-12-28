@@ -17,6 +17,8 @@ import re
 import shutil
 import struct
 import subprocess
+import ipaddress
+import socket
 import sys
 import threading
 import time
@@ -5493,46 +5495,35 @@ class AdaDesktopApp:
             pass
         return ""
 
-    @staticmethod
-    def _should_auto_web_search(msg: str) -> bool:
-        low = (msg or "").strip().lower()
-        if len(low) < 4:
+    _FIND_PREFIX_RE = re.compile(
+        r"^(?:(?:hey|hi|ok|okay)\s+)?(?:(?:desktop\s+)?ada[,:]?\s+)?"
+        r"(?:(?:please|pls)\s+)?"
+        r"(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?)?"
+        r"find(?:\s+me|\s+us|\s+out)?\s*:?\s+(.+)$",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    @classmethod
+    def _clean_find_query(cls, msg: str) -> str:
+        raw = (msg or "").strip()
+        m = cls._FIND_PREFIX_RE.match(raw)
+        q = m.group(1).strip() if m else ""
+        q = re.sub(r"^(?:search|look up|google)\s*:?\s*", "", q, flags=re.IGNORECASE).strip()
+        return q.rstrip("?!.")
+
+    @classmethod
+    def _should_auto_web_search(cls, msg: str) -> bool:
+        raw = (msg or "").strip()
+        low = raw.lower()
+        if len(low) < 6:
             return False
-        # Skip purely local/app commands and tiny banter
         local_only = (
             "remember:", "memory:", "tip:", "rule:", "playbook:",
             "look at my screen", "check my screen", "peek at my screen", "what's on my screen", "whats on my screen",
         )
         if any(low.startswith(p) or p in low for p in local_only):
             return False
-        trivial = ("hi", "hey", "hello", "yo", "lol", "lmao", "thanks", "thank you", "ok", "okay", "nice", "cool", "good morning", "good night", "gn", "gm")
-        if low.rstrip("!.?") in trivial:
-            return False
-        explicit = (
-            "search ", "search:", "look up ", "lookup ", "google ", "google:", "find me ", "find a ",
-            "check online", "web search", "browse ", "show me links", "give me links", "source link",
-        )
-        if any(p in low for p in explicit):
-            return True
-        # Live/shopping/current/factual signals
-        search_terms = (
-            "under $", "budget ", "best ", "compare ", "vs ", "versus ", "worth it", "should i buy",
-            "prebuilt", "parts list", "pc build", "computer setup", "pc setup", "gaming pc",
-            "power supply", "psu ", "ram ", "ddr5", "ddr4", "gpu ", "cpu ", "motherboard", "nvme", "ssd ",
-            "price", "prices", "how much", "cost ", "deal ", "deals", "on sale", "in stock", "buy ",
-            "spec ", "specs", "benchmark", "review ", "reviews", "recommend", "download ", "where can i",
-            "today", "tonight", "tomorrow", "yesterday", "latest", "newest", "current ", "right now",
-            "news", "weather", "forecast", "score", "scores", "standings", "release date", "patch notes",
-            "2025", "2026", "2027", "driver ", "drivers", "official site", "website for",
-        )
-        if any(p in low for p in search_terms) or re.search(r"\bunder\s+\$?\d", low):
-            return True
-        # General factual questions that don't just refer to Ada/Doc's private chat
-        q_starts = ("what is ", "what's ", "whats ", "who is ", "who's ", "when is ", "when does ", "when did ", "where is ", "where do ", "how do i ", "how to ")
-        personal_refs = ("ada", "work ada", "desktop ada", "tux", "our ", "my ", "relay", "council", "sanctuary", "your ", "you ")
-        if low.startswith(q_starts) and not any(pr in low for pr in personal_refs) and len(low.split()) >= 4:
-            return True
-        return False
+        return bool(cls._clean_find_query(raw))
 
     @staticmethod
     def _extract_grounding_sources(resp) -> list[dict]:
@@ -5563,8 +5554,60 @@ class AdaDesktopApp:
         return sources
 
     @staticmethod
-    def _search_web_snippets_free(query: str, max_results: int = 5) -> list[dict]:
-        clean_q = re.sub(r"^(?:search|look up|google)\s*:?\s*", "", (query or "").strip(), flags=re.IGNORECASE).strip()
+    def _is_safe_public_url(url: str) -> bool:
+        try:
+            parsed = urllib.parse.urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                return False
+            host = parsed.hostname.strip().lower()
+            if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+                return False
+            for info in socket.getaddrinfo(host, None):
+                ip = ipaddress.ip_address(info[4][0])
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _fetch_page_excerpt(cls, url: str, max_chars: int = 1800) -> str:
+        if not cls._is_safe_public_url(url):
+            return ""
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+        }
+        try:
+            resp = requests.get(url, headers=headers, timeout=5, stream=True, allow_redirects=True)
+            if resp.status_code != 200:
+                return ""
+            if not cls._is_safe_public_url(resp.url):
+                return ""
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if "html" not in ctype and "text/plain" not in ctype:
+                return ""
+            chunks = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                total += len(chunk)
+                if total >= 180000:
+                    break
+            raw = b"".join(chunks).decode(resp.encoding or "utf-8", errors="ignore")
+            raw = re.sub(r"<!--.*?-->", " ", raw, flags=re.DOTALL)
+            raw = re.sub(r"<(script|style|noscript|svg|header|footer|nav)\b[^>]*>.*?</\1>", " ", raw, flags=re.IGNORECASE | re.DOTALL)
+            text = html.unescape(re.sub(r"<[^>]+>", " ", raw))
+            text = re.sub(r"\s+", " ", text).strip()
+            return text[:max_chars]
+        except Exception:
+            return ""
+
+    @classmethod
+    def _search_web_snippets_free(cls, query: str, max_results: int = 5, read_top_pages: bool = False, excerpt_chars: int = 1800) -> list[dict]:
+        clean_q = cls._clean_find_query(query) or re.sub(r"^(?:search|look up|google|find(?:\s+me)?)\s*:?\s*", "", (query or "").strip(), flags=re.IGNORECASE).strip()
         if not clean_q:
             return []
         headers = {
@@ -5624,6 +5667,11 @@ class AdaDesktopApp:
                         break
         except Exception:
             return results
+        if read_top_pages and results:
+            for item in results[:2]:
+                excerpt = cls._fetch_page_excerpt(item["url"], max_chars=excerpt_chars)
+                if excerpt:
+                    item["excerpt"] = excerpt
         return results
 
     def _call_single_model(
@@ -5999,12 +6047,15 @@ class AdaDesktopApp:
 
                 local_search_block = ""
                 if wants_web_search and web_sources:
+                    local_lines = []
+                    for s in web_sources[:5]:
+                        line = f"- {s['title']} ({s['url']}): {s.get('snippet', '')}"
+                        if s.get("excerpt"):
+                            line += f"\n  Page text: {s['excerpt'][:800]}"
+                        local_lines.append(line)
                     local_search_block = (
-                        "\n[Live Web Search Results]:\n"
-                        + "\n".join(
-                            f"- {s['title']} ({s['url']}): {s.get('snippet', '')}"
-                            for s in web_sources[:5]
-                        )
+                        f"\n[Live Web Search Results as of {today_str}]:\n"
+                        + "\n".join(local_lines)
                         + "\nUse these real results to answer clearly and accurately. Do not invent prices or URLs."
                     )
 
@@ -6029,8 +6080,8 @@ class AdaDesktopApp:
             if brain_mode == "local":
                 try:
                     if wants_web_search:
-                        self.ui_queue.put(("status", "Searching the web locally..."))
-                        web_sources = self._search_web_snippets_free(msg, max_results=5)
+                        self.ui_queue.put(("status", "Finding live web results..."))
+                        web_sources = self._search_web_snippets_free(msg, max_results=5, read_top_pages=True, excerpt_chars=900)
                     reply = _run_local_slm(slm_wake_lbl)
                     used_engine = _local_engine_tag() + (" + Web" if web_sources else "")
                 except FileNotFoundError:
@@ -6040,8 +6091,8 @@ class AdaDesktopApp:
                     if brain_mode == "hybrid":
                         try:
                             if wants_web_search:
-                                self.ui_queue.put(("status", "Searching the web locally..."))
-                                web_sources = self._search_web_snippets_free(msg, max_results=5)
+                                self.ui_queue.put(("status", "Finding live web results..."))
+                                web_sources = self._search_web_snippets_free(msg, max_results=5, read_top_pages=True, excerpt_chars=900)
                             reply = _run_local_slm("No Gemini key — " + slm_wake_lbl[0].lower() + slm_wake_lbl[1:])
                             used_engine = _local_engine_tag() + (" + Web" if web_sources else "")
                         except FileNotFoundError:
@@ -6087,17 +6138,20 @@ class AdaDesktopApp:
 
                             # Never silently serve ungrounded stale prices if Gemini skipped Google Search or grounding failed
                             if not web_sources:
-                                self.ui_queue.put(("status", "No live Google sources — checking web snippets..."))
-                                ddg_sources = self._search_web_snippets_free(msg, max_results=5)
+                                self.ui_queue.put(("status", "Reading live web results..."))
+                                ddg_sources = self._search_web_snippets_free(msg, max_results=5, read_top_pages=True, excerpt_chars=1800)
                                 if ddg_sources:
                                     web_sources = ddg_sources
-                                    snip_txt = f"\n\n[Live Web Search Results as of {today_str}]:\n" + "\n".join(
-                                        f"- {s['title']} ({s['url']}): {s.get('snippet', '')}"
-                                        for s in web_sources
-                                    )
+                                    snip_lines = []
+                                    for s in web_sources:
+                                        line = f"- {s['title']} ({s['url']}): {s.get('snippet', '')}"
+                                        if s.get("excerpt"):
+                                            line += f"\n  Page excerpt: {s['excerpt']}"
+                                        snip_lines.append(line)
+                                    snip_txt = f"\n\n[Live Web Search Results as of {today_str}]:\n" + "\n".join(snip_lines)
                                     parts_with_web = list(parts) + [snip_txt]
                                     reply = self._generate_with_fallback(parts_with_web, system_instruction, json_mode=False).strip()
-                                    used_engine = "Gemini + Web Snippets"
+                                    used_engine = "Gemini + Web Read"
                                 elif grounding_err is not None:
                                     raise grounding_err
                                 elif reply:
