@@ -5518,6 +5518,7 @@ class AdaDesktopApp:
         search_terms = (
             "under $", "budget ", "best ", "compare ", "vs ", "versus ", "worth it", "should i buy",
             "prebuilt", "parts list", "pc build", "computer setup", "pc setup", "gaming pc",
+            "power supply", "psu ", "ram ", "ddr5", "ddr4", "gpu ", "cpu ", "motherboard", "nvme", "ssd ",
             "price", "prices", "how much", "cost ", "deal ", "deals", "on sale", "in stock", "buy ",
             "spec ", "specs", "benchmark", "review ", "reviews", "recommend", "download ", "where can i",
             "today", "tonight", "tomorrow", "yesterday", "latest", "newest", "current ", "right now",
@@ -5900,9 +5901,10 @@ class AdaDesktopApp:
 
             bridge_section = f"\n\n[Shared Bridge Memory with Work Ada]:\n{memory_block}" if memory_block else ""
 
+            today_str = datetime.now().strftime("%B %d, %Y")
             wants_web_search = self._should_auto_web_search(msg)
             search_tone_rule = (
-                "- WEB SEARCH MODE: Doc is asking for live/searchable info. Give a crisp, genuinely helpful answer with concrete options, prices, dates, or steps from your live web results (short structured options are totally fine here!). Never invent prices, specs, or URLs.\n"
+                f"- WEB SEARCH MODE (Today is {today_str}): Doc is asking for live/searchable info. Base all prices, specs, availability, and dates strictly on your live web search results — NEVER quote old prices from training memory or invent specs/URLs. If no live sources are provided, say plainly that you couldn't verify current prices right now.\n"
                 if wants_web_search else ""
             )
 
@@ -6063,9 +6065,13 @@ class AdaDesktopApp:
                     parts.append(f"{hist_txt}\nDoc: {msg}".strip())
                     try:
                         if wants_web_search:
+                            parts_for_search = list(parts) + [
+                                f"[Today is {today_str}. Use live Google Search before answering — do not rely on old training memory for current prices or specs.]"
+                            ]
+                            grounding_err = None
                             try:
                                 reply, web_sources = self._generate_with_fallback(
-                                    parts,
+                                    parts_for_search,
                                     system_instruction,
                                     json_mode=False,
                                     use_web_search=True,
@@ -6075,21 +6081,31 @@ class AdaDesktopApp:
                                 if web_sources:
                                     used_engine = "Gemini + Google Search"
                             except Exception as search_err:
+                                grounding_err = search_err
                                 if self._is_fatal_key_error(str(search_err).lower()) or self._is_network_or_offline_error(str(search_err)):
                                     raise search_err
-                                # Fallback cleanly to free DuckDuckGo snippets fed into plain Gemini (zero grounding quota needed)
-                                self.ui_queue.put(("status", "Falling back to free web search..."))
-                                web_sources = self._search_web_snippets_free(msg, max_results=5)
-                                if web_sources:
-                                    snip_txt = "\n\n[Live Web Search Results]:\n" + "\n".join(
+
+                            # Never silently serve ungrounded stale prices if Gemini skipped Google Search or grounding failed
+                            if not web_sources:
+                                self.ui_queue.put(("status", "No live Google sources — checking web snippets..."))
+                                ddg_sources = self._search_web_snippets_free(msg, max_results=5)
+                                if ddg_sources:
+                                    web_sources = ddg_sources
+                                    snip_txt = f"\n\n[Live Web Search Results as of {today_str}]:\n" + "\n".join(
                                         f"- {s['title']} ({s['url']}): {s.get('snippet', '')}"
                                         for s in web_sources
                                     )
                                     parts_with_web = list(parts) + [snip_txt]
                                     reply = self._generate_with_fallback(parts_with_web, system_instruction, json_mode=False).strip()
                                     used_engine = "Gemini + Web Snippets"
+                                elif grounding_err is not None:
+                                    raise grounding_err
+                                elif reply:
+                                    used_engine = "Gemini (No live sources)"
+                                    if "couldn't verify" not in reply.lower() and "live web" not in reply.lower():
+                                        reply = "(Heads up, Doc — I couldn't pull live web results for this, so don't trust any prices below without checking.)\n\n" + reply
                                 else:
-                                    raise search_err
+                                    raise RuntimeError("No live search results came back.")
                         else:
                             reply = self._generate_with_fallback(parts, system_instruction, json_mode=False).strip()
                     except Exception as chat_err:

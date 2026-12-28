@@ -2793,7 +2793,7 @@ app.get("/api/git/status", async (_req, res) => {
   try {
     const { execFileSync } = await import("child_process");
     const safeArgs = ["-c", `safe.directory=${repoDir}`];
-    const opts = { cwd: repoDir, encoding: "utf8" as const };
+    const opts = { cwd: repoDir, encoding: "utf8" as const, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
     const status = execFileSync("git", [...safeArgs, "status", "--short"], opts);
     let lastCommit = "";
     try {
@@ -2837,7 +2837,7 @@ app.post("/api/git/push", async (req, res) => {
       "-c",
       `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basicAuth}`,
     ];
-    const opts = { cwd: repoDir, encoding: "utf8" as const };
+    const opts = { cwd: repoDir, encoding: "utf8" as const, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
     const cleanUrl = `https://${safeRepo}`;
 
     if (!fs.existsSync(path.join(repoDir, ".git"))) {
@@ -2845,9 +2845,13 @@ app.post("/api/git/push", async (req, res) => {
     }
     execFileSync("git", [...safeArgs, "config", "user.name", "xxDoc315xx"], opts);
     execFileSync("git", [...safeArgs, "config", "user.email", "xxDoc315xx@hotmail.com"], opts);
-    try {
+    const remotes = execFileSync("git", [...safeArgs, "remote"], opts)
+      .split(/\r?\n/)
+      .map((r) => r.trim())
+      .filter(Boolean);
+    if (remotes.includes("origin")) {
       execFileSync("git", [...safeArgs, "remote", "set-url", "origin", cleanUrl], opts);
-    } catch {
+    } else {
       execFileSync("git", [...safeArgs, "remote", "add", "origin", cleanUrl], opts);
     }
 
