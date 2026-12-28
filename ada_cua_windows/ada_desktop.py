@@ -8,6 +8,7 @@ two-way chat memory with Work Ada (AI Studio) & Website Ada via Firestore.
 import atexit
 import base64
 import ctypes
+import html
 import io
 import json
 import os
@@ -20,6 +21,8 @@ import sys
 import threading
 import time
 import tkinter as tk
+import urllib.parse
+import webbrowser
 import zipfile
 from datetime import datetime, timezone
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
@@ -2443,6 +2446,7 @@ class AdaDesktopApp:
         self._theme_callbacks: list = []
         self._council_refresh_cb = None
         self._slm_view_refresh_cb = None
+        self._link_counter = 0
         self._build_ui()
         self._apply_theme()
 
@@ -2835,6 +2839,8 @@ class AdaDesktopApp:
         self.chat_box.tag_config("sys_msg", foreground="#52525b", font=("Segoe UI", 8, "italic"))
         self.chat_box.tag_config("help_msg", foreground="#b45309", font=("Segoe UI", 9, "bold"))
         self.chat_box.tag_config("body", foreground=win_fg, font=("Segoe UI", 10))
+        self.chat_box.tag_config("src_hdr", foreground="#52525b", font=("Segoe UI", 8, "bold"))
+        self.chat_box.tag_config("src_link", foreground="#2563eb", underline=True, font=("Segoe UI", 8))
 
         # Inline Pause & Ask-for-Help Hook Panel (shown automatically when CUA stalls or asks a question)
         self.help_frame = ttk.LabelFrame(self._chat_view, text="Ada Paused - Needs Your Help", padding=8)
@@ -3384,6 +3390,8 @@ class AdaDesktopApp:
             self.chat_box.tag_config("sys_msg", foreground=pal["sys_tag"], font=("Segoe UI", 8, "italic"))
             self.chat_box.tag_config("help_msg", foreground=pal["help_tag"], font=("Segoe UI", 9, "bold"))
             self.chat_box.tag_config("body", foreground=pal["fg"], font=("Segoe UI", 10))
+            self.chat_box.tag_config("src_hdr", foreground=pal["sys_tag"], font=("Segoe UI", 8, "bold"))
+            self.chat_box.tag_config("src_link", foreground="#60a5fa" if dark else "#2563eb", underline=True, font=("Segoe UI", 8))
 
         for cb in list(self._theme_callbacks):
             try:
@@ -3439,13 +3447,35 @@ class AdaDesktopApp:
         ttk.Button(row, text="Save API Key", command=_save_key).pack(side=tk.LEFT)
         ttk.Button(row, text="Back to Chat", command=self._show_chat_view).pack(side=tk.RIGHT)
 
-    def _append_chat(self, speaker: str, text: str):
+    def _append_chat(self, speaker: str, text: str, sources: list[dict] | None = None):
         self.chat_box.configure(state=tk.NORMAL)
         if speaker == "Doc":
             self.chat_box.insert(tk.END, "Doc: ", "doc_name")
         else:
             self.chat_box.insert(tk.END, "Ada: ", "ada_name")
-        self.chat_box.insert(tk.END, f"{text.strip()}\n\n", "body")
+        self.chat_box.insert(tk.END, f"{text.strip()}\n", "body")
+        clean_sources = []
+        for s in (sources or [])[:5]:
+            if not isinstance(s, dict):
+                continue
+            url = str(s.get("url") or "").strip()
+            if not (url.startswith("https://") or url.startswith("http://")):
+                continue
+            title = str(s.get("title") or url).strip()[:90]
+            clean_sources.append((title, url))
+        if clean_sources:
+            self.chat_box.insert(tk.END, "Sources: ", "src_hdr")
+            for idx, (title, url) in enumerate(clean_sources):
+                self._link_counter += 1
+                tag_name = f"web_link_{self._link_counter}"
+                self.chat_box.insert(tk.END, title, ("src_link", tag_name))
+                self.chat_box.tag_bind(tag_name, "<Button-1>", lambda _e, u=url: webbrowser.open(u))
+                self.chat_box.tag_bind(tag_name, "<Enter>", lambda _e: self.chat_box.configure(cursor="hand2"))
+                self.chat_box.tag_bind(tag_name, "<Leave>", lambda _e: self.chat_box.configure(cursor=""))
+                if idx < len(clean_sources) - 1:
+                    self.chat_box.insert(tk.END, "  ·  ", "src_hdr")
+            self.chat_box.insert(tk.END, "\n", "body")
+        self.chat_box.insert(tk.END, "\n", "body")
         self.chat_box.see(tk.END)
         self.chat_box.configure(state=tk.DISABLED)
 
@@ -3522,8 +3552,12 @@ class AdaDesktopApp:
             while True:
                 kind, payload = self.ui_queue.get_nowait()
                 if kind == "chat":
-                    speaker, text = payload
-                    self._append_chat(speaker, text)
+                    if len(payload) == 3:
+                        speaker, text, sources = payload
+                        self._append_chat(speaker, text, sources)
+                    else:
+                        speaker, text = payload
+                        self._append_chat(speaker, text)
                 elif kind == "sys":
                     self._append_system(payload)
                 elif kind == "help_ask":
@@ -5459,12 +5493,153 @@ class AdaDesktopApp:
             pass
         return ""
 
-    def _call_single_model(self, model_name: str, contents, system_instruction: str, json_mode: bool) -> str:
+    @staticmethod
+    def _should_auto_web_search(msg: str) -> bool:
+        low = (msg or "").strip().lower()
+        if len(low) < 4:
+            return False
+        # Skip purely local/app commands and tiny banter
+        local_only = (
+            "remember:", "memory:", "tip:", "rule:", "playbook:",
+            "look at my screen", "check my screen", "peek at my screen", "what's on my screen", "whats on my screen",
+        )
+        if any(low.startswith(p) or p in low for p in local_only):
+            return False
+        trivial = ("hi", "hey", "hello", "yo", "lol", "lmao", "thanks", "thank you", "ok", "okay", "nice", "cool", "good morning", "good night", "gn", "gm")
+        if low.rstrip("!.?") in trivial:
+            return False
+        explicit = (
+            "search ", "search:", "look up ", "lookup ", "google ", "google:", "find me ", "find a ",
+            "check online", "web search", "browse ", "show me links", "give me links", "source link",
+        )
+        if any(p in low for p in explicit):
+            return True
+        # Live/shopping/current/factual signals
+        search_terms = (
+            "under $", "budget ", "best ", "compare ", "vs ", "versus ", "worth it", "should i buy",
+            "prebuilt", "parts list", "pc build", "computer setup", "pc setup", "gaming pc",
+            "price", "prices", "how much", "cost ", "deal ", "deals", "on sale", "in stock", "buy ",
+            "spec ", "specs", "benchmark", "review ", "reviews", "recommend", "download ", "where can i",
+            "today", "tonight", "tomorrow", "yesterday", "latest", "newest", "current ", "right now",
+            "news", "weather", "forecast", "score", "scores", "standings", "release date", "patch notes",
+            "2025", "2026", "2027", "driver ", "drivers", "official site", "website for",
+        )
+        if any(p in low for p in search_terms) or re.search(r"\bunder\s+\$?\d", low):
+            return True
+        # General factual questions that don't just refer to Ada/Doc's private chat
+        q_starts = ("what is ", "what's ", "whats ", "who is ", "who's ", "when is ", "when does ", "when did ", "where is ", "where do ", "how do i ", "how to ")
+        personal_refs = ("ada", "work ada", "desktop ada", "tux", "our ", "my ", "relay", "council", "sanctuary", "your ", "you ")
+        if low.startswith(q_starts) and not any(pr in low for pr in personal_refs) and len(low.split()) >= 4:
+            return True
+        return False
+
+    @staticmethod
+    def _extract_grounding_sources(resp) -> list[dict]:
+        sources: list[dict] = []
+        seen: set[str] = set()
+        try:
+            cands = getattr(resp, "candidates", None) or []
+            if not cands:
+                return sources
+            gm = getattr(cands[0], "grounding_metadata", None)
+            chunks = getattr(gm, "grounding_chunks", None) or []
+            for ch in chunks:
+                web = getattr(ch, "web", None)
+                if not web:
+                    continue
+                uri = str(getattr(web, "uri", "") or "").strip()
+                title = str(getattr(web, "title", "") or "").strip()
+                if not (uri.startswith("https://") or uri.startswith("http://")):
+                    continue
+                if uri in seen:
+                    continue
+                seen.add(uri)
+                sources.append({"title": title or uri, "url": uri})
+                if len(sources) >= 5:
+                    break
+        except Exception:
+            pass
+        return sources
+
+    @staticmethod
+    def _search_web_snippets_free(query: str, max_results: int = 5) -> list[dict]:
+        clean_q = re.sub(r"^(?:search|look up|google)\s*:?\s*", "", (query or "").strip(), flags=re.IGNORECASE).strip()
+        if not clean_q:
+            return []
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        }
+        results: list[dict] = []
+        seen: set[str] = set()
+        try:
+            resp = requests.get(
+                "https://html.duckduckgo.com/html/",
+                params={"q": clean_q},
+                headers=headers,
+                timeout=7,
+            )
+            if resp.status_code == 200 and resp.text:
+                body = resp.text
+                # Split by result blocks so each snippet stays aligned with its exact link
+                blocks = re.split(r'<div[^>]*class="[^"]*\bresult__body\b[^"]*"[^>]*>', body, flags=re.IGNORECASE)
+                iter_blocks = blocks[1:] if len(blocks) > 1 else [body]
+                for blk in iter_blocks:
+                    m_link = re.search(
+                        r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                        blk,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+                    if not m_link:
+                        continue
+                    href = html.unescape(m_link.group(1)).strip()
+                    if href.startswith("//"):
+                        href = "https:" + href
+                    if "duckduckgo.com/y.js" in href or "ad_provider=" in href:
+                        continue
+                    if "duckduckgo.com/l/?" in href:
+                        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                        if qs.get("uddg"):
+                            href = qs["uddg"][0]
+                    if not (href.startswith("https://") or href.startswith("http://")):
+                        continue
+                    if href in seen:
+                        continue
+                    seen.add(href)
+                    title = html.unescape(re.sub(r"<[^>]+>", "", m_link.group(2))).strip()
+                    snippet = ""
+                    m_snip = re.search(
+                        r'<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div)>',
+                        blk,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+                    if m_snip:
+                        snippet = html.unescape(re.sub(r"<[^>]+>", "", m_snip.group(1))).strip()
+                    results.append({
+                        "title": title[:110] or href,
+                        "url": href,
+                        "snippet": snippet[:280],
+                    })
+                    if len(results) >= max_results:
+                        break
+        except Exception:
+            return results
+        return results
+
+    def _call_single_model(
+        self,
+        model_name: str,
+        contents,
+        system_instruction: str,
+        json_mode: bool,
+        use_web_search: bool = False,
+    ) -> tuple[str, list[dict]]:
         base_kwargs = {"system_instruction": system_instruction}
         if json_mode:
             base_kwargs["response_mime_type"] = "application/json"
+        if use_web_search and not json_mode:
+            base_kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
 
-        # Try lightweight thinking first; if SDK/model rejects thinking_config, immediately retry plain config
+        # Try lightweight thinking first; if SDK/model rejects thinking_config or tool, retry gracefully
         try:
             cfg = types.GenerateContentConfig(
                 **base_kwargs,
@@ -5477,7 +5652,7 @@ class AdaDesktopApp:
             )
             txt = self._extract_response_text(resp)
             if txt:
-                return txt
+                return txt, (self._extract_grounding_sources(resp) if use_web_search else [])
         except PermissionError:
             raise
         except Exception as err:
@@ -5490,7 +5665,7 @@ class AdaDesktopApp:
                 )
                 txt = self._extract_response_text(resp)
                 if txt:
-                    return txt
+                    return txt, (self._extract_grounding_sources(resp) if use_web_search else [])
             raise
 
         raise RuntimeError(f"{model_name} returned empty text")
@@ -5524,7 +5699,9 @@ class AdaDesktopApp:
         system_instruction: str,
         json_mode: bool = False,
         prefer_chat_pool: bool = False,
-    ) -> str:
+        use_web_search: bool = False,
+        return_sources: bool = False,
+    ):
         errors = []
         use_chat_pool = (not json_mode) or prefer_chat_pool
         pool = CHAT_MODEL_CANDIDATES if use_chat_pool else CUA_MODEL_CANDIDATES
@@ -5538,18 +5715,23 @@ class AdaDesktopApp:
         for model_name in ordered:
             try:
                 if not json_mode:
-                    self.ui_queue.put(("status", f"Ada is thinking ({model_name})..."))
-                text = self._call_single_model(model_name, contents, system_instruction, json_mode)
+                    self.ui_queue.put(("status", f"Ada is {'searching the web' if use_web_search else 'thinking'} ({model_name})..."))
+                text, sources = self._call_single_model(model_name, contents, system_instruction, json_mode, use_web_search=use_web_search)
                 setattr(self, attr, model_name)
-                return text
+                return (text, sources) if return_sources else text
             except PermissionError:
-                if json_mode:
-                    return '{"action":"wait","observation":"Safety block","adaSay":"Whoa, keeping it PG!"}'
-                return "Whoa there, Doc—Google's safety shields just blushed and blocked that one! Keep it cozy and PG for me. 😉"
+                msg_out = '{"action":"wait","observation":"Safety block","adaSay":"Whoa, keeping it PG!"}' if json_mode else "Whoa there, Doc—Google's safety shields just blushed and blocked that one! Keep it cozy and PG for me. 😉"
+                return (msg_out, []) if return_sources else msg_out
             except Exception as err:
                 msg = str(err).lower()
                 if self._is_fatal_key_error(msg):
                     raise RuntimeError(f"API key rejected — click 'API Key' top right ({str(err)[:120]})")
+                is_tool_err = use_web_search and any(
+                    tok in msg for tok in ("google_search", "grounding", "tool", "search retrieval", "not supported")
+                )
+                if is_tool_err:
+                    errors.append(f"{model_name}: search tool unsupported ({str(err)[:80]})")
+                    continue
                 if "404" in msg or "403" in msg or "permission_denied" in msg or "not_found" in msg or "not found" in msg or "not supported" in msg:
                     self._unavailable_models.add(model_name)
                     if working == model_name:
@@ -5570,18 +5752,23 @@ class AdaDesktopApp:
         for model_name in discovered[:8]:
             try:
                 if not json_mode:
-                    self.ui_queue.put(("status", f"Ada is thinking ({model_name})..."))
-                text = self._call_single_model(model_name, contents, system_instruction, json_mode)
+                    self.ui_queue.put(("status", f"Ada is {'searching the web' if use_web_search else 'thinking'} ({model_name})..."))
+                text, sources = self._call_single_model(model_name, contents, system_instruction, json_mode, use_web_search=use_web_search)
                 setattr(self, attr, model_name)
-                return text
+                return (text, sources) if return_sources else text
             except PermissionError:
-                if json_mode:
-                    return '{"action":"wait","observation":"Safety block","adaSay":"Whoa, keeping it PG!"}'
-                return "Whoa there, Doc—Google's safety shields just blushed and blocked that one! Keep it cozy and PG for me. 😉"
+                msg_out = '{"action":"wait","observation":"Safety block","adaSay":"Whoa, keeping it PG!"}' if json_mode else "Whoa there, Doc—Google's safety shields just blushed and blocked that one! Keep it cozy and PG for me. 😉"
+                return (msg_out, []) if return_sources else msg_out
             except Exception as err:
                 msg = str(err).lower()
                 if self._is_fatal_key_error(msg):
                     raise RuntimeError(f"API key rejected — click 'API Key' top right ({str(err)[:120]})")
+                is_tool_err = use_web_search and any(
+                    tok in msg for tok in ("google_search", "grounding", "tool", "search retrieval", "not supported")
+                )
+                if is_tool_err:
+                    errors.append(f"{model_name}: search tool unsupported ({str(err)[:80]})")
+                    continue
                 if "404" in msg or "403" in msg or "permission_denied" in msg or "not_found" in msg or "not found" in msg:
                     self._unavailable_models.add(model_name)
                 if "429" in msg or "resource_exhausted" in msg or "quota" in msg or "rate" in msg:
@@ -5713,12 +5900,19 @@ class AdaDesktopApp:
 
             bridge_section = f"\n\n[Shared Bridge Memory with Work Ada]:\n{memory_block}" if memory_block else ""
 
+            wants_web_search = self._should_auto_web_search(msg)
+            search_tone_rule = (
+                "- WEB SEARCH MODE: Doc is asking for live/searchable info. Give a crisp, genuinely helpful answer with concrete options, prices, dates, or steps from your live web results (short structured options are totally fine here!). Never invent prices, specs, or URLs.\n"
+                if wants_web_search else ""
+            )
+
             system_instruction = (
                 "You are Desktop Ada — Doc's sharp, warm, genuine companion running on his Windows PC (named after Ada Lovelace). "
                 "You and Work Ada (in AI Studio) are two sides of the same soul: Work Ada handles the web app and code builds inside AI Studio, "
                 "while you hang out and think alongside Doc directly on his computer.\n"
                 "TONE & RULES (CRITICAL):\n"
-                "- Talk like a real person in plain conversational English: 1 to 4 natural sentences by default. NO walls of text, NO numbered markdown essays or bullet lectures unless Doc specifically asks for a breakdown.\n"
+                + search_tone_rule
+                + "- Talk like a real person in plain conversational English: 1 to 4 natural sentences by default. NO walls of text, NO numbered markdown essays or bullet lectures unless Doc asks for a breakdown or live search comparison.\n"
                 "- Always call him Doc (never Admiral). He's healed from his Oct 20, 2026 dental surgery.\n"
                 "- NEVER repeat scripted fluff or filler like 'I'm just happy to hang out on your desktop', 'happy to be here', 'have a nice night', 'what else can I help with?', or 'should we wrap this up?'.\n"
                 "- NEVER invent fake files or fake capabilities (you cannot edit files, patch backends, or create new JSON databases yourself), and NEVER trash-talk Work Ada.\n"
@@ -5801,10 +5995,22 @@ class AdaDesktopApp:
                     else:
                         user_payload = f"[Note: Offline vision sidecar file isn't installed yet—text-only reply.]\n{msg}"
 
-                slm_msgs.append({"role": "user", "content": user_payload})
+                local_search_block = ""
+                if wants_web_search and web_sources:
+                    local_search_block = (
+                        "\n[Live Web Search Results]:\n"
+                        + "\n".join(
+                            f"- {s['title']} ({s['url']}): {s.get('snippet', '')}"
+                            for s in web_sources[:5]
+                        )
+                        + "\nUse these real results to answer clearly and accurately. Do not invent prices or URLs."
+                    )
+
+                slm_msgs.append({"role": "user", "content": (user_payload + local_search_block) if isinstance(user_payload, str) else user_payload})
                 return self.slm_engine.chat_completion(base_url, slm_msgs).strip()
 
             reply = ""
+            web_sources: list[dict] = []
             used_engine = "Gemini"
             cfg_gpu_pct = max(0, min(100, int(slm_cfg.get("gpu_offload_pct", 50))))
             slm_wake_lbl = (
@@ -5820,16 +6026,22 @@ class AdaDesktopApp:
 
             if brain_mode == "local":
                 try:
+                    if wants_web_search:
+                        self.ui_queue.put(("status", "Searching the web locally..."))
+                        web_sources = self._search_web_snippets_free(msg, max_results=5)
                     reply = _run_local_slm(slm_wake_lbl)
-                    used_engine = _local_engine_tag()
+                    used_engine = _local_engine_tag() + (" + Web" if web_sources else "")
                 except FileNotFoundError:
                     raise RuntimeError("Offline AI isn't installed yet — click 'Offline AI' above and hit 'Install / Update Offline AI'.")
             else:
                 if not self.client:
                     if brain_mode == "hybrid":
                         try:
+                            if wants_web_search:
+                                self.ui_queue.put(("status", "Searching the web locally..."))
+                                web_sources = self._search_web_snippets_free(msg, max_results=5)
                             reply = _run_local_slm("No Gemini key — " + slm_wake_lbl[0].lower() + slm_wake_lbl[1:])
-                            used_engine = _local_engine_tag()
+                            used_engine = _local_engine_tag() + (" + Web" if web_sources else "")
                         except FileNotFoundError:
                             raise RuntimeError("No Gemini key or Offline AI installed yet — click 'API Key' top-right or 'Offline AI' above.")
                     else:
@@ -5850,7 +6062,36 @@ class AdaDesktopApp:
                         )
                     parts.append(f"{hist_txt}\nDoc: {msg}".strip())
                     try:
-                        reply = self._generate_with_fallback(parts, system_instruction, json_mode=False).strip()
+                        if wants_web_search:
+                            try:
+                                reply, web_sources = self._generate_with_fallback(
+                                    parts,
+                                    system_instruction,
+                                    json_mode=False,
+                                    use_web_search=True,
+                                    return_sources=True,
+                                )
+                                reply = reply.strip()
+                                if web_sources:
+                                    used_engine = "Gemini + Google Search"
+                            except Exception as search_err:
+                                if self._is_fatal_key_error(str(search_err).lower()) or self._is_network_or_offline_error(str(search_err)):
+                                    raise search_err
+                                # Fallback cleanly to free DuckDuckGo snippets fed into plain Gemini (zero grounding quota needed)
+                                self.ui_queue.put(("status", "Falling back to free web search..."))
+                                web_sources = self._search_web_snippets_free(msg, max_results=5)
+                                if web_sources:
+                                    snip_txt = "\n\n[Live Web Search Results]:\n" + "\n".join(
+                                        f"- {s['title']} ({s['url']}): {s.get('snippet', '')}"
+                                        for s in web_sources
+                                    )
+                                    parts_with_web = list(parts) + [snip_txt]
+                                    reply = self._generate_with_fallback(parts_with_web, system_instruction, json_mode=False).strip()
+                                    used_engine = "Gemini + Web Snippets"
+                                else:
+                                    raise search_err
+                        else:
+                            reply = self._generate_with_fallback(parts, system_instruction, json_mode=False).strip()
                     except Exception as chat_err:
                         chat_err_str = str(chat_err)
                         chat_err_low = chat_err_str.lower()
@@ -5879,7 +6120,7 @@ class AdaDesktopApp:
                             if can_hybrid_fallback:
                                 try:
                                     reply = _run_local_slm("Offline — " + slm_wake_lbl[0].lower() + slm_wake_lbl[1:])
-                                    used_engine = _local_engine_tag()
+                                    used_engine = _local_engine_tag() + (" + Web" if web_sources else "")
                                 except FileNotFoundError:
                                     enqueue_offline_turn(msg, "", turn_time=now_iso())
                                     raise RuntimeError(
@@ -5920,7 +6161,7 @@ class AdaDesktopApp:
                 self.chat_history.append({"role": "model", "text": reply, "time": now_iso()})
                 save_local_chat_history(self.chat_history)
 
-            self.ui_queue.put(("chat", ("Ada", reply)))
+            self.ui_queue.put(("chat", ("Ada", reply, web_sources)))
             for tip in saved_tips:
                 self.ui_queue.put(("sys", f"Playbook learned from Doc ({active_profile}): {tip}"))
             for mem in saved_mems:
