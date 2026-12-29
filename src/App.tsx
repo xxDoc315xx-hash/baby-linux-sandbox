@@ -176,7 +176,7 @@ export default function App() {
           <ProjectCanvas />
         )}
       </main>
-      <SpellGrammarAssistant />
+      <SpellGrammarAssistant viewKey={currentView} />
     </div>
   );
 }

@@ -47,9 +47,9 @@
     },
     {
       "id": "spell_grammar_check",
-      "name": "Spelling & Grammar Check (Web + Desktop Ada)",
+      "name": "Always-On Spell Check (Web + Desktop Ada)",
       "status": "active",
-      "summary": "Web app enables native browser spellcheck plus a floating Check button / Alt+G powered by POST /api/proofread (with Apply & Undo) across all text inputs. Desktop Ada adds offline typo quick-fix, right-click menu, Ctrl+G AI grammar check, and Abc✓ button across all 6 text inputs (zero extra installs)."
+      "summary": "Zero-button, always-on spell check everywhere. Web app turns on native browser red-squiggly spellcheck across every standard input/textarea on every tab. Desktop Ada auto-corrects common typos live as Doc types (Space/punctuation) across all 6 text inputs, with Ctrl+Z / right-click Undo."
     }
   ],
   "notes": [

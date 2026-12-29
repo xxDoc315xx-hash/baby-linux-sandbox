@@ -3686,6 +3686,55 @@ def quick_fix_typos(text: str) -> tuple[str, list[tuple[str, str]]]:
     return "".join(out_parts), fixes
 
 
+_SPELL_DELIM_KEYSYMS = {
+    "space", "period", "comma", "exclam", "question", "semicolon", "colon", "parenright",
+}
+
+
+def quick_fix_last_word(text: str, cursor_idx: int) -> tuple[str, int, str, str] | None:
+    """Fix the single word immediately before a just-typed delimiter (space/punctuation)."""
+    if not text or cursor_idx < 2 or cursor_idx > len(text):
+        return None
+    delim = text[cursor_idx - 1]
+    if delim not in " .,!?;:)":
+        return None
+    before_delim = text[: cursor_idx - 1]
+    # Skip while inside backtick code span
+    if before_delim.count("`") % 2 == 1:
+        return None
+    # Grab the contiguous non-space token ending right before the delimiter
+    tok_match = re.search(r"(\S+)$", before_delim)
+    if not tok_match:
+        return None
+    token = tok_match.group(1)
+    # Skip URLs, file paths, flags, emails, or tokens with underscores/digits
+    if any(ch in token for ch in ("/", "\\", "@", "_", ":")):
+        return None
+    if re.search(r"\d", token):
+        return None
+    # Match a pure trailing alpha word (allowing optional leading punctuation like "(" or quote)
+    w_match = re.search(r"([A-Za-z]+)$", token)
+    if not w_match:
+        return None
+    word = w_match.group(1)
+    repl = _COMMON_TYPO_MAP.get(word.lower())
+    if not repl or repl.lower() == word.lower():
+        return None
+    if word.isupper() and len(word) > 1 and repl.isalpha():
+        final = repl.upper()
+    elif word[0].isupper() and repl[0].islower():
+        final = repl[0].upper() + repl[1:]
+    else:
+        final = repl
+    if final == word:
+        return None
+    w_start = tok_match.start(1) + w_match.start(1)
+    w_end = tok_match.start(1) + w_match.end(1)
+    new_text = text[:w_start] + final + text[w_end:]
+    new_cursor = cursor_idx + (len(final) - len(word))
+    return new_text, new_cursor, word, final
+
+
 def _parse_proofread_json(raw_out: str, original_text: str) -> dict | None:
     cleaned = str(raw_out or "").strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
@@ -4309,7 +4358,7 @@ class AdaDesktopApp:
         entry_row.pack(fill=tk.X)
 
         self.msg_entry = ttk.Entry(entry_row, font=("Segoe UI", 10))
-        self.msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=3)
+        self.msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=3)
         self.msg_entry.bind("<Return>", lambda _e: self.send_chat())
         self._attach_proofread_to_entry(self.msg_entry, inline=True)
 
@@ -4319,43 +4368,6 @@ class AdaDesktopApp:
             command=self.send_chat,
         )
         self.send_btn.pack(side=tk.RIGHT)
-
-        self.spell_btn = ttk.Button(
-            entry_row,
-            text="Abc✓",
-            width=5,
-            command=lambda: self._run_proofread_for_entry(self.msg_entry, inline=True),
-        )
-        self.spell_btn.pack(side=tk.RIGHT, padx=(0, 4))
-
-        # Hidden inline Spelling & Grammar preview bar (shown only during active check)
-        self.proofread_bar = ttk.Frame(input_card, padding=(4, 4, 4, 0))
-        self.proofread_status_lbl = ttk.Label(
-            self.proofread_bar,
-            text="",
-            font=("Segoe UI", 8),
-            wraplength=540,
-            justify=tk.LEFT,
-        )
-        self.proofread_status_lbl.pack(fill=tk.X, pady=(0, 3))
-        pr_btn_row = ttk.Frame(self.proofread_bar)
-        pr_btn_row.pack(fill=tk.X)
-        self.proofread_apply_btn = ttk.Button(
-            pr_btn_row,
-            text="Apply Fix",
-            command=self._apply_inline_proofread,
-        )
-        self.proofread_apply_btn.pack(side=tk.LEFT)
-        self.proofread_undo_btn = ttk.Button(
-            pr_btn_row,
-            text="Undo",
-            command=lambda: self._undo_proofread_for_entry(self.msg_entry),
-        )
-        ttk.Button(
-            pr_btn_row,
-            text="Keep Mine",
-            command=self._hide_inline_proofread,
-        ).pack(side=tk.RIGHT)
 
         # CUA Game Control Panel
         cua_card = ttk.LabelFrame(self._chat_view, text="Desktop Hands (CUA · F12 Stops)", padding=8)
@@ -7428,34 +7440,62 @@ class AdaDesktopApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _attach_proofread_to_entry(self, entry, inline: bool = False):
+        last_fix: dict[str, str] = {}
+
+        def _on_key_release(event):
+            ks = getattr(event, "keysym", "") or ""
+            if ks not in _SPELL_DELIM_KEYSYMS:
+                return
+            try:
+                text = entry.get()
+                cursor = entry.index(tk.INSERT)
+            except Exception:
+                return
+            fixed = quick_fix_last_word(text, cursor)
+            if not fixed:
+                return
+            new_text, new_cursor, old_w, new_w = fixed
+            self._proofread_undo[id(entry)] = text
+            last_fix["old"] = old_w
+            last_fix["new"] = new_w
+            try:
+                entry.delete(0, tk.END)
+                entry.insert(0, new_text)
+                entry.icursor(new_cursor)
+            except Exception:
+                pass
+
+        def _undo_entry(_ev=None):
+            prev = self._proofread_undo.pop(id(entry), None)
+            if prev is None:
+                return None
+            last_fix.clear()
+            self._set_entry_text(entry, prev)
+            return "break"
+
         def _show_menu(event):
             menu = tk.Menu(entry, tearoff=0)
             menu.add_command(label="Cut", command=lambda: entry.event_generate("<<Cut>>"))
             menu.add_command(label="Copy", command=lambda: entry.event_generate("<<Copy>>"))
             menu.add_command(label="Paste", command=lambda: entry.event_generate("<<Paste>>"))
             menu.add_command(label="Select All", command=lambda: entry.selection_range(0, tk.END))
-            menu.add_separator()
-            menu.add_command(
-                label="Quick Fix Spelling (Offline)",
-                command=lambda: self._quick_spell_fix_entry(entry, inline=inline),
-            )
-            menu.add_command(
-                label="Check Spelling & Grammar (Ctrl+G)",
-                command=lambda: self._run_proofread_for_entry(entry, inline=inline),
-            )
             if id(entry) in self._proofread_undo:
-                menu.add_command(
-                    label="Undo Last Fix",
-                    command=lambda: self._undo_proofread_for_entry(entry),
+                menu.add_separator()
+                label = (
+                    f"Undo Auto-Fix ({last_fix['old']} → {last_fix['new']})"
+                    if last_fix.get("old") and last_fix.get("new")
+                    else "Undo Last Auto-Fix"
                 )
+                menu.add_command(label=label, command=_undo_entry)
             try:
                 menu.tk_popup(event.x_root, event.y_root)
             finally:
                 menu.grab_release()
 
+        entry.bind("<KeyRelease>", _on_key_release, add="+")
+        entry.bind("<Control-z>", _undo_entry, add="+")
+        entry.bind("<Control-Z>", _undo_entry, add="+")
         entry.bind("<Button-3>", _show_menu, add="+")
-        entry.bind("<Control-g>", lambda _e: (self._run_proofread_for_entry(entry, inline=inline), "break")[1], add="+")
-        entry.bind("<Control-G>", lambda _e: (self._run_proofread_for_entry(entry, inline=inline), "break")[1], add="+")
 
     def _generate_with_fallback(
         self,
@@ -7701,7 +7741,7 @@ class AdaDesktopApp:
                 "- Idea Notes: Doc can say 'make a note' to save an idea straight to Firestore (sanctuary-memories/ada-idea-notes) and Work Ada's archived notes file.\n"
                 "- CUA Vision-to-Action + Reward Learner: Built into Desktop Ada (_cua_worker) with game-window cropping, auto-refocus, HD capture for PokéRogue/Chess/Chat, multi-step action chaining (up to 4), before/after stall frame comparison, pixel-diff reward learning saved in SQLite (cua_action_scores), DirectInput, Playbook tips, low-nag self-recovery, and F12 stop.\n"
                 "- Memory: Fast SQLite FTS5 archive, automatic daily recaps, date-aware yesterday/last-night recall, and cached past 'find' results all run locally in AdaData.\n"
-                "- Spelling & Grammar Check: Live everywhere in Desktop Ada (right-click any input, press Ctrl+G, or click Abc✓ next to Send) with instant offline typo fixing + Gemini grammar check and Undo.\n"
+                "- Spelling & Grammar Check: Always-on automatic typo correction runs live as Doc types in every Desktop Ada input (no buttons needed; Ctrl+Z or right-click undoes the last fix).\n"
                 "- Games Lounge in the web app has 7 games (Frontier Defense, Chess vs. Ada, Texas Hold'em, Cozy Blackjack, Four-in-a-Row, Tic-Tac-Toe, Fish Hunt).\n"
             )
 
