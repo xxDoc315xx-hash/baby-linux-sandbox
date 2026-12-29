@@ -35,15 +35,21 @@
     },
     {
       "id": "desktop_cua_loop",
-      "name": "Windows CUA Vision-to-Action Loop",
+      "name": "Windows CUA Vision-to-Action + Reward Learner",
       "status": "active",
-      "summary": "Built in ada_cua_windows/ada_desktop.py (_cua_worker) and ada_cua.py. Screenshot capture -> Gemini vision JSON action -> DirectInput clicks/keys, chess move_piece, browser type_and_send, Playbook tips, pause-and-ask-help, F12 emergency stop."
+      "summary": "Built in ada_cua_windows/ada_desktop.py (_cua_worker) and ada_cua.py. Screenshot capture, pixel-diff reward learning saved in SQLite (cua_action_scores), Gemini vision JSON action, DirectInput clicks/keys, chess move_piece, browser type_and_send, Playbook tips, low-nag self-recovery (pause_on_stuck defaults OFF), F12 emergency stop."
+    },
+    {
+      "id": "desktop_rl_trainer",
+      "name": "Standalone RL Game Trainer (CartPole-v1)",
+      "status": "active",
+      "summary": "Built in ada_cua_windows/ada_rl_trainer.py (run_rl_trainer.bat). Pure-Python Tabular Q-Learning trainer (uses Gymnasium if installed for live visual window, or built-in CartPole-v1 physics with zero downloads). Saves learned brain to AdaData/rl_brain_cartpole.json."
     },
     {
       "id": "desktop_sqlite_memory",
       "name": "Desktop Ada SQLite FTS5 Memory, Daily Recaps & Search Cache",
       "status": "active",
-      "summary": "Fast stdlib SQLite FTS5 index (AdaData/memory_index.sqlite3) for chat history, archived chats, cached 'find' web search results, automatic per-day recaps, and on-demand date recall (yesterday / last night / today)."
+      "summary": "Fast stdlib SQLite FTS5 index (AdaData/memory_index.sqlite3) for chat history, archived chats, cached 'find' web search results, CUA action reward scores, automatic per-day recaps, and on-demand date recall (yesterday / last night / today)."
     }
   ],
   "notes": [

@@ -844,6 +844,21 @@ def _open_memory_db() -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cua_action_scores (
+            profile TEXT NOT NULL,
+            action_key TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            wins INTEGER NOT NULL DEFAULT 0,
+            fails INTEGER NOT NULL DEFAULT 0,
+            avg_change REAL NOT NULL DEFAULT 0.0,
+            ema_reward REAL NOT NULL DEFAULT 0.0,
+            last_used TEXT NOT NULL,
+            PRIMARY KEY (profile, action_key)
+        )
+        """
+    )
     if _MEMORY_FTS5_AVAILABLE is not False:
         try:
             conn.execute(
@@ -1360,6 +1375,161 @@ def search_local_chat_archive(query: str, live_history: list[dict] | None = None
             return results
         except Exception:
             return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def _frame_change_score(before_jpeg: bytes, after_jpeg: bytes) -> float:
+    """Returns 0..100 mean grayscale pixel difference between two frames (fast, pure Pillow)."""
+    try:
+        img_a = Image.open(io.BytesIO(before_jpeg)).convert("L").resize((64, 36), Image.Resampling.BILINEAR)
+        img_b = Image.open(io.BytesIO(after_jpeg)).convert("L").resize((64, 36), Image.Resampling.BILINEAR)
+        px_a = list(img_a.getdata())
+        px_b = list(img_b.getdata())
+        if not px_a or len(px_a) != len(px_b):
+            return 0.0
+        total_diff = sum(abs(a - b) for a, b in zip(px_a, px_b))
+        return round((total_diff / (len(px_a) * 255.0)) * 100.0, 2)
+    except Exception:
+        return 0.0
+
+
+def _make_cua_action_key(step: dict) -> str:
+    action = str(step.get("action") or "wait").strip().lower()
+    if action in ("press_key", "hold_key"):
+        key = normalize_key(str(step.get("key") or ""))
+        return f"{action}:{key}" if key else action
+    if action == "hotkey":
+        keys = [normalize_key(str(k)) for k in (step.get("keys") or []) if str(k).strip()]
+        return f"hotkey:{'+'.join(keys[:3])}" if keys else "hotkey"
+    if action in ("click", "double_click", "right_click", "move", "drag"):
+        nx = _to_coord(step.get("x"))
+        ny = _to_coord(step.get("y"))
+        if nx is not None and ny is not None:
+            gx = int(round(max(0.0, min(1000.0, nx)) / 50.0) * 50)
+            gy = int(round(max(0.0, min(1000.0, ny)) / 50.0) * 50)
+            return f"{action}:{gx},{gy}"
+    return action
+
+
+def record_cua_outcome(profile: str, step: dict, executed: bool, change_pct: float) -> float | None:
+    """Updates persistent per-profile EMA reward score from real screen changes."""
+    action = str(step.get("action") or "wait").strip().lower()
+    if action in ("wait", "done", "ask_help", "need_help", "help", "pause"):
+        return None
+    if not executed:
+        reward = -1.0
+        win, fail = 0, 1
+    elif change_pct >= 1.8:
+        reward = 1.0
+        win, fail = 1, 0
+    elif change_pct >= 0.5:
+        reward = 0.25
+        win, fail = 0, 0
+    else:
+        reward = -0.6
+        win, fail = 0, 1
+
+    action_key = _make_cua_action_key(step)
+    prof = str(profile or "generic").strip().lower()[:40] or "generic"
+    ts = now_iso()
+    with _memory_db_lock:
+        conn = None
+        try:
+            conn = _open_memory_db()
+            row = conn.execute(
+                "SELECT attempts, wins, fails, avg_change, ema_reward FROM cua_action_scores WHERE profile = ? AND action_key = ?",
+                (prof, action_key),
+            ).fetchone()
+            if row:
+                att = int(row["attempts"]) + 1
+                wins = int(row["wins"]) + win
+                fails = int(row["fails"]) + fail
+                avg_chg = ((float(row["avg_change"]) * (att - 1)) + float(change_pct)) / att
+                ema = (float(row["ema_reward"]) * 0.65) + (reward * 0.35)
+            else:
+                att, wins, fails = 1, win, fail
+                avg_chg = float(change_pct)
+                ema = reward
+            conn.execute(
+                """
+                INSERT INTO cua_action_scores(profile, action_key, attempts, wins, fails, avg_change, ema_reward, last_used)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile, action_key) DO UPDATE SET
+                    attempts = excluded.attempts,
+                    wins = excluded.wins,
+                    fails = excluded.fails,
+                    avg_change = excluded.avg_change,
+                    ema_reward = excluded.ema_reward,
+                    last_used = excluded.last_used
+                """,
+                (prof, action_key, att, wins, fails, round(avg_chg, 2), round(ema, 3), ts),
+            )
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return reward
+
+
+def format_cua_learning_prompt(profile: str) -> str:
+    """Builds compact proven/dead action hints from saved CUA screen-change rewards."""
+    prof = str(profile or "generic").strip().lower()[:40] or "generic"
+    with _memory_db_lock:
+        conn = None
+        try:
+            conn = _open_memory_db()
+            good = conn.execute(
+                """
+                SELECT action_key, attempts, wins, ema_reward
+                FROM cua_action_scores
+                WHERE profile = ? AND attempts >= 1 AND ema_reward >= 0.25
+                ORDER BY ema_reward DESC, wins DESC
+                LIMIT 5
+                """,
+                (prof,),
+            ).fetchall()
+            bad = conn.execute(
+                """
+                SELECT action_key, attempts, fails, ema_reward
+                FROM cua_action_scores
+                WHERE profile = ? AND attempts >= 2 AND ema_reward <= -0.25
+                ORDER BY ema_reward ASC, fails DESC
+                LIMIT 5
+                """,
+                (prof,),
+            ).fetchall()
+            lines = []
+            if good:
+                lines.append(
+                    "Proven working inputs: "
+                    + ", ".join(
+                        f"{r['action_key']} (score {r['ema_reward']:+.2f}, {int(round(100 * r['wins'] / max(1, r['attempts'])))}% hit)"
+                        for r in good
+                    )
+                )
+            if bad:
+                lines.append(
+                    "Avoid dead/no-effect inputs: "
+                    + ", ".join(
+                        f"{r['action_key']} (score {r['ema_reward']:+.2f}, {r['fails']}/{r['attempts']} dead)"
+                        for r in bad
+                    )
+                )
+            if not lines:
+                return ""
+            return f"\nLearned Action Rewards on '{prof}' (measured from real screen changes):\n- " + "\n- ".join(lines) + "\n"
+        except Exception:
+            return ""
         finally:
             if conn is not None:
                 try:
@@ -3253,7 +3423,7 @@ class AdaDesktopApp:
         self.voice_var = tk.BooleanVar(value=False)
         self.topmost_var = tk.BooleanVar(value=False)
         self.overnight_var = tk.BooleanVar(value=True)
-        self.pause_on_stuck_var = tk.BooleanVar(value=True)
+        self.pause_on_stuck_var = tk.BooleanVar(value=False)
         self.help_save_pb_var = tk.BooleanVar(value=True)
         self.council_auto_var = tk.BooleanVar(value=load_council_auto_pref())
         self.game_var = tk.StringVar(value="generic")
@@ -6904,7 +7074,8 @@ class AdaDesktopApp:
                 "- Web search ('find'): Live in your main chat when Doc starts a message with 'find' (Gemini Google Search + DuckDuckGo + top-2 page read, clickable Sources links, cached locally in SQLite).\n"
                 "- Relay links & images: Doc can say 'send that to work ada' to post clickable links & online image previews into Ada Relay (Open Room stays OFF unless Doc turns it on).\n"
                 "- Idea Notes: Doc can say 'make a note' to save an idea straight to Firestore (sanctuary-memories/ada-idea-notes) and Work Ada's archived notes file.\n"
-                "- CUA Vision-to-Action loop: Built into Desktop Ada (_cua_worker) with screenshot capture, Gemini vision JSON actions, DirectInput, chess moves, Playbook tips, and F12 stop.\n"
+                "- CUA Vision-to-Action + Reward Learner: Built into Desktop Ada (_cua_worker) with screenshot capture, pixel-diff reward learning saved in SQLite (cua_action_scores), Gemini vision JSON actions, DirectInput, chess moves, Playbook tips, low-nag self-recovery, and F12 stop.\n"
+                "- Standalone RL Trainer: ada_rl_trainer.py (run_rl_trainer.bat) trains a real Tabular Q-Learning CartPole agent locally (uses Gymnasium if installed, or built-in CartPole physics with zero downloads) and saves its learned brain to AdaData/rl_brain_cartpole.json.\n"
                 "- Memory: Fast SQLite FTS5 archive, automatic daily recaps, date-aware yesterday/last-night recall, and cached past 'find' results all run locally in AdaData.\n"
                 "- Games Lounge in the web app has 7 games (Frontier Defense, Chess vs. Ada, Texas Hold'em, Cozy Blackjack, Four-in-a-Row, Tic-Tac-Toe, Fish Hunt).\n"
             )
@@ -7678,12 +7849,11 @@ class AdaDesktopApp:
                     if playbook_tips
                     else ""
                 )
+                learned_rewards_block = format_cua_learning_prompt(profile)
                 pause_hint = (
-                    "PAUSE-AND-ASK-HELP HOOK ENABLED: If a screen confuses you, you aren't sure what to pick (e.g. an unfamiliar reward/menu), "
-                    "or your last 2-3 moves didn't work, set action='ask_help' and put ONE clear question for Doc in helpQuestion (and adaSay) "
-                    "so Doc can pause, update your Playbook, and let you test it!\n"
+                    "PAUSE-AND-ASK-HELP HOOK ENABLED: Try adjusting your move first, and only set action='ask_help' with ONE clear question in helpQuestion if you are genuinely stuck after multiple different attempts.\n"
                     if self.pause_on_stuck_var.get()
-                    else ""
+                    else "SELF-RELIANT MODE: Do NOT emit ask_help when unsure — try alternative keys/clicks (z/enter/space/x/escape/arrows or new coords) and use the screen-change rewards in recent steps to adapt!\n"
                 )
                 doc_help_block = (
                     f"\nDOC JUST ANSWERED YOUR QUESTION — FOLLOW THIS NOW: {pending_help_answer}\n"
@@ -7722,7 +7892,7 @@ class AdaDesktopApp:
                     f"{window_scope_rule}"
                     "CRITICAL: If action is click/double_click/right_click/move/drag/move_piece, x and y MUST be integers 0..1000 (NEVER null!). "
                     f"{style_line}"
-                    f"{pause_hint}{hint}{playbook_block}{doc_help_block}\n"
+                    f"{pause_hint}{hint}{playbook_block}{learned_rewards_block}{doc_help_block}\n"
                     f"Return ONE single JSON object (NOT a JSON array) with keys: observation, thought, action {action_list}, "
                     f"x, y, endX, endY{chess_extra_keys}, key, keys, text, submit, scrollDelta, durationMs, adaSay, helpQuestion, learnedRule. "
                     "Leave learnedRule empty ('') on normal turns; ONLY fill learnedRule with ONE short (<120 char) reusable tip "
@@ -7819,23 +7989,39 @@ class AdaDesktopApp:
                         return
                     continue
 
+                change_pct = 0.0
+                if executed and action not in ("wait", "done", "ask_help"):
+                    try:
+                        time.sleep(0.35)
+                        after_jpg, _, _ = capture_screen_jpeg(max_width=320, quality=42)
+                        change_pct = _frame_change_score(jpg_bytes, after_jpg)
+                    except Exception:
+                        change_pct = 0.0
+                reward = record_cua_outcome(profile, step, executed, change_pct)
+
                 if not executed:
                     cua_hist.append({
                         "action": action,
-                        "summary": f"FAILED {action} (missing x,y coords or key!)",
+                        "summary": f"FAILED {action} [reward={reward:+.2f}] (missing x,y coords or key!)",
                         "observation": "Action did nothing — supply integer x,y (0..1000) or use press_key!",
                     })
                 else:
                     if is_browser_chat and action in ("type", "type_and_send") and step.get("text"):
                         browser_said_log.append(str(step.get("text")).strip()[:260])
                     detail = step.get("key") or (f"({step.get('x')},{step.get('y')})" if step.get("x") is not None else "") or step.get("text") or ""
+                    rew_tag = ""
+                    if reward is not None:
+                        rew_tag = f" [chg={change_pct:.1f}% rew={reward:+.2f}]"
+                    obs_note = step.get("observation", "")
+                    if reward is not None and change_pct < 0.5:
+                        obs_note = f"NO VISUAL CHANGE ({change_pct:.1f}%) — try a different key or coordinate! {obs_note}".strip()
                     cua_hist.append({
                         "action": action,
-                        "summary": f"{action} {detail}".strip(),
-                        "observation": step.get("observation", ""),
+                        "summary": f"{action} {detail}{rew_tag}".strip(),
+                        "observation": obs_note,
                     })
                 if step_num % 25 == 0:
-                    push_cua_telemetry("milestone", profile, step_num, f"Last: {action} — {step.get('observation', '')}"[:240])
+                    push_cua_telemetry("milestone", profile, step_num, f"Last: {action} (chg={change_pct:.1f}%) — {step.get('observation', '')}"[:240])
 
                 # Automatic Stall / Confusion Loop Hook
                 if self.pause_on_stuck_var.get():
@@ -7876,24 +8062,24 @@ class AdaDesktopApp:
                         same_action_streak = 1
                         last_action_sig = sig
                     recent_sigs.append(sig)
-                    if len(recent_sigs) > 8:
-                        recent_sigs = recent_sigs[-8:]
+                    if len(recent_sigs) > 12:
+                        recent_sigs = recent_sigs[-12:]
                     oscillating = (
-                        len(recent_sigs) >= 6
-                        and recent_sigs[-1] == recent_sigs[-3] == recent_sigs[-5]
-                        and recent_sigs[-2] == recent_sigs[-4] == recent_sigs[-6]
+                        len(recent_sigs) >= 10
+                        and recent_sigs[-1] == recent_sigs[-3] == recent_sigs[-5] == recent_sigs[-7]
+                        and recent_sigs[-2] == recent_sigs[-4] == recent_sigs[-6] == recent_sigs[-8]
                         and recent_sigs[-1] != recent_sigs[-2]
                     )
 
-                    wait_limit = 8 if is_browser_chat else 4
+                    wait_limit = 10 if is_browser_chat else 8
                     stall_question = ""
-                    if same_action_streak >= 4:
+                    if same_action_streak >= 8:
                         move_desc = step.get("key") or action
-                        stall_question = f"I tried '{move_desc}' 4 times in a row here and seem stuck ({step.get('observation', '')[:80]}). What am I doing wrong?"
+                        stall_question = f"I tried '{move_desc}' 8 times in a row here and seem stuck ({step.get('observation', '')[:80]}). What am I doing wrong?"
                     elif wait_streak >= wait_limit:
                         stall_question = f"I've waited {wait_limit} turns in a row because I'm not sure what to do on this screen ({step.get('observation', '')[:80]}). What should I pick or press?"
-                    elif failed_streak >= 2:
-                        stall_question = "My last couple moves couldn't run cleanly here. What key or spot on screen should I use?"
+                    elif failed_streak >= 4:
+                        stall_question = "My last 4 moves couldn't run cleanly here. What key or spot on screen should I use?"
                     elif oscillating:
                         stall_question = "I keep bouncing back and forth between the same two moves without progressing. What should I do instead?"
 
