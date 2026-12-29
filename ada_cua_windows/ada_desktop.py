@@ -3525,13 +3525,62 @@ class AdaDesktopApp:
         ttk.Button(row, text="Save API Key", command=_save_key).pack(side=tk.LEFT)
         ttk.Button(row, text="Back to Chat", command=self._show_chat_view).pack(side=tk.RIGHT)
 
+    def _insert_text_with_links(self, box, text: str, base_tag: str = "body", link_tag: str = "src_link"):
+        token_re = re.compile(
+            r'\[([^\]\n]+)\]\((https?://[^\s<>()]+)\)|(https?://[^\s<>()]+[^\s<>().,;:!?\'"\]])',
+            flags=re.IGNORECASE,
+        )
+        pos = 0
+        for m in token_re.finditer(text):
+            if m.start() > pos:
+                box.insert(tk.END, text[pos:m.start()], base_tag)
+            label = m.group(1) or m.group(3)
+            url = (m.group(2) or m.group(3) or "").strip()
+            if url.startswith(("https://", "http://")):
+                self._link_counter += 1
+                tag_name = f"inline_link_{self._link_counter}"
+                box.insert(tk.END, label, (link_tag, tag_name))
+                box.tag_bind(tag_name, "<Button-1>", lambda _e, u=url: webbrowser.open(u))
+                box.tag_bind(tag_name, "<Enter>", lambda _e, b=box: b.configure(cursor="hand2"))
+                box.tag_bind(tag_name, "<Leave>", lambda _e, b=box: b.configure(cursor=""))
+            else:
+                box.insert(tk.END, m.group(0), base_tag)
+            pos = m.end()
+        if pos < len(text):
+            box.insert(tk.END, text[pos:], base_tag)
+
+    @staticmethod
+    def _extract_links_from_text(text: str) -> tuple[list[dict], list[str]]:
+        links: list[dict] = []
+        images: list[str] = []
+        seen_l: set[str] = set()
+        seen_i: set[str] = set()
+        token_re = re.compile(
+            r'\[([^\]\n]+)\]\((https?://[^\s<>()]+)\)|(https?://[^\s<>()]+[^\s<>().,;:!?\'"\]])',
+            flags=re.IGNORECASE,
+        )
+        for m in token_re.finditer(text or ""):
+            label = (m.group(1) or "").strip()
+            url = (m.group(2) or m.group(3) or "").strip().rstrip(".,;:!?'\"")[:600]
+            if not url.startswith(("https://", "http://")):
+                continue
+            if re.search(r"\.(?:png|jpe?g|webp|gif)(?:\?|$)", url, flags=re.IGNORECASE):
+                if url not in seen_i and len(images) < 4:
+                    seen_i.add(url)
+                    images.append(url)
+            elif url not in seen_l and len(links) < 5:
+                seen_l.add(url)
+                links.append({"title": (label or url)[:90], "url": url})
+        return links, images
+
     def _append_chat(self, speaker: str, text: str, sources: list[dict] | None = None):
         self.chat_box.configure(state=tk.NORMAL)
         if speaker == "Doc":
             self.chat_box.insert(tk.END, "Doc: ", "doc_name")
         else:
             self.chat_box.insert(tk.END, "Ada: ", "ada_name")
-        self.chat_box.insert(tk.END, f"{text.strip()}\n", "body")
+        self._insert_text_with_links(self.chat_box, text.strip(), "body", "src_link")
+        self.chat_box.insert(tk.END, "\n", "body")
         clean_sources = []
         for s in (sources or [])[:5]:
             if not isinstance(s, dict):
@@ -5383,6 +5432,7 @@ class AdaDesktopApp:
         feed_box.tag_config("desktop_ada", foreground=pal["ada_tag"], font=("Segoe UI", 9, "bold"))
         feed_box.tag_config("spark", foreground="#22d3ee" if dark else "#0e7490", font=("Segoe UI", 9, "bold"))
         feed_box.tag_config("body", foreground=pal["fg"], font=("Segoe UI", 9))
+        feed_box.tag_config("src_link", foreground="#60a5fa" if dark else "#2563eb", underline=True, font=("Segoe UI", 9))
 
         last_rendered_sig = [""]
 
@@ -5406,12 +5456,25 @@ class AdaDesktopApp:
                     tag = sender if sender in ("doc", "work_ada", "website_ada", "desktop_ada", "spark") else "work_ada"
                     label = m.get("senderLabel") or "Ada"
                     feed_box.insert(tk.END, f"{label}: ", tag)
-                    feed_box.insert(tk.END, f"{m.get('text', '').strip()}\n", "body")
+                    self._insert_text_with_links(feed_box, m.get("text", "").strip(), "body", "src_link")
+                    feed_box.insert(tk.END, "\n", "body")
                     m_links = m.get("links") or []
                     m_imgs = m.get("images") or []
                     if m_links:
-                        titles = ", ".join(str(lk.get("title") or lk.get("url"))[:45] for lk in m_links[:5])
-                        feed_box.insert(tk.END, f"  Links ({len(m_links)}): {titles}\n", "body")
+                        feed_box.insert(tk.END, f"  Links: ", "body")
+                        for idx, lk in enumerate(m_links[:5]):
+                            lk_url = str(lk.get("url") or "").strip()
+                            lk_title = str(lk.get("title") or lk_url)[:50]
+                            if lk_url.startswith(("https://", "http://")):
+                                self._link_counter += 1
+                                lk_tag = f"council_link_{self._link_counter}"
+                                feed_box.insert(tk.END, lk_title, ("src_link", lk_tag))
+                                feed_box.tag_bind(lk_tag, "<Button-1>", lambda _e, u=lk_url: webbrowser.open(u))
+                                feed_box.tag_bind(lk_tag, "<Enter>", lambda _e, b=feed_box: b.configure(cursor="hand2"))
+                                feed_box.tag_bind(lk_tag, "<Leave>", lambda _e, b=feed_box: b.configure(cursor=""))
+                                if idx < len(m_links[:5]) - 1:
+                                    feed_box.insert(tk.END, "  ·  ", "body")
+                        feed_box.insert(tk.END, "\n", "body")
                     if m_imgs:
                         feed_box.insert(tk.END, f"  Images ({len(m_imgs)}): open Ada Relay tab on website to preview\n", "body")
                     feed_box.insert(tk.END, "\n", "body")
@@ -6350,20 +6413,27 @@ class AdaDesktopApp:
             )
             shared_to_relay_note = ""
             if wants_relay_share:
-                share_links = list(self._last_web_sources[:5]) if (web_sources or self._last_web_sources) else []
-                share_images = list(self._last_web_images[:4]) if (web_sources or self._last_web_images) else []
-                # Include any direct image/http URLs Doc pasted in the message
-                for raw_u in re.findall(r"https?://[^\s<>()]+", msg):
-                    clean_u = raw_u.rstrip(".,;:!?'\"")[:600]
-                    if re.search(r"\.(?:png|jpe?g|webp|gif)(?:\?|$)", clean_u, flags=re.IGNORECASE):
-                        if clean_u not in share_images and len(share_images) < 4:
-                            share_images.append(clean_u)
-                    elif all(lk.get("url") != clean_u for lk in share_links) and len(share_links) < 5:
-                        share_links.append({"title": clean_u[:70], "url": clean_u})
+                share_links = list(self._last_web_sources[:5]) if web_sources else []
+                share_images = list(self._last_web_images[:4]) if web_sources else []
+                # Pull Markdown [title](url) and raw URLs from current message + reply + last 4 turns
+                scan_texts = [msg, reply] + [str(h.get("text") or "") for h in live_snapshot[-4:]]
+                for txt_chunk in scan_texts:
+                    c_links, c_imgs = self._extract_links_from_text(txt_chunk)
+                    for lk in c_links:
+                        if all(x.get("url") != lk["url"] for x in share_links) and len(share_links) < 5:
+                            share_links.append(lk)
+                    for iu in c_imgs:
+                        if iu not in share_images and len(share_images) < 4:
+                            share_images.append(iu)
+                # Fall back to last find results only if the recent turns had no URLs
+                if not share_links and self._last_web_sources:
+                    share_links = list(self._last_web_sources[:5])
+                if not share_images and self._last_web_images:
+                    share_images = list(self._last_web_images[:4])
                 if web_sources:
                     share_text = reply
                 else:
-                    share_text = f"Sharing my latest find for Doc: {reply}" if (share_links or share_images) else reply
+                    share_text = f"Sharing for Doc: {reply}" if (share_links or share_images) else reply
                 try:
                     updated_c = post_council_message(
                         "desktop_ada",

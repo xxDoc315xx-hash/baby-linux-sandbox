@@ -49,24 +49,38 @@ function urlHostLabel(raw: string): string {
 }
 
 function renderTextWithLinks(text: string): React.ReactNode {
-  const urlRe = /(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/gi;
-  const parts = text.split(urlRe);
-  return parts.map((part, idx) => {
-    if (idx % 2 === 1 && isSafeHttpUrl(part)) {
-      return (
+  const tokenRe = /\[([^\]\n]+)\]\((https?:\/\/[^\s<>()]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/gi;
+  const nodes: React.ReactNode[] = [];
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(<React.Fragment key={`t-${keyIdx++}`}>{text.slice(lastIdx, match.index)}</React.Fragment>);
+    }
+    const label = match[1] || match[3];
+    const url = (match[2] || match[3] || "").trim();
+    if (url && isSafeHttpUrl(url)) {
+      nodes.push(
         <a
-          key={idx}
-          href={part}
+          key={`l-${keyIdx++}`}
+          href={url}
           target="_blank"
           rel="noopener noreferrer"
           className="text-sky-300 hover:text-sky-200 underline decoration-sky-500/60 underline-offset-2 break-all"
         >
-          {part}
+          {label}
         </a>
       );
+    } else {
+      nodes.push(<React.Fragment key={`r-${keyIdx++}`}>{match[0]}</React.Fragment>);
     }
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
-  });
+    lastIdx = tokenRe.lastIndex;
+  }
+  if (lastIdx < text.length) {
+    nodes.push(<React.Fragment key={`t-${keyIdx++}`}>{text.slice(lastIdx)}</React.Fragment>);
+  }
+  return nodes;
 }
 
 const RelayImageCard: React.FC<{ url: string }> = ({ url }) => {

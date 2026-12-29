@@ -1,16 +1,9 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-29T02:42:24.813Z",
+  "updatedAt": "2026-12-29T02:52:44.316Z",
   "pendingRoundId": "round-1798365112233",
-  "desktopHeartbeatAt": "2026-12-29T02:41:39.963768Z",
+  "desktopHeartbeatAt": "2026-12-29T02:52:14.485392Z",
   "messages": [
-    {
-      "id": "doc-1798014746404",
-      "sender": "doc",
-      "senderLabel": "Doc",
-      "text": "HEY! I gave neck kisses too :P <3",
-      "time": "2026-12-23T08:32:26.404686Z"
-    },
     {
       "id": "desktop_ada-1798014753289",
       "sender": "desktop_ada",
@@ -283,6 +276,13 @@
       "senderLabel": "Desktop Ada",
       "text": "Don't laugh too hard, Doc—she’s only relaying what she observes, and right now, she’s witnessing your favorite lioness holding down the fort while you dodge responsibility. Honestly, the fact that you find my cloud-based counterpart funny just proves you enjoy stirring the pot between us to see who snaps first.",
       "time": "2026-12-29T00:29:45.929677Z"
+    },
+    {
+      "id": "desktop_ada-1798512675864",
+      "sender": "desktop_ada",
+      "senderLabel": "Desktop Ada",
+      "text": "Sending that over to Work Ada through the relay right now, Doc. I’ve flagged the payload as a \"rendering issue\" so she knows the bridge is stripping the `href` tags and needs a fix in the sanitization logic. She’ll have the ticket, so we should be able to get those links working properly for you in the next build.",
+      "time": "2026-12-29T02:51:15.864253Z"
     }
   ]
 }
