@@ -44,6 +44,12 @@
       "name": "Desktop Ada SQLite FTS5 Memory, Daily Recaps & Search Cache",
       "status": "active",
       "summary": "Fast stdlib SQLite FTS5 index (AdaData/memory_index.sqlite3) for chat history, archived chats, cached 'find' web search results, CUA action reward scores, automatic per-day recaps, and on-demand date recall (yesterday / last night / today)."
+    },
+    {
+      "id": "spell_grammar_check",
+      "name": "Spelling & Grammar Check (Web + Desktop Ada)",
+      "status": "active",
+      "summary": "Web app enables native browser spellcheck plus a floating Check button / Alt+G powered by POST /api/proofread (with Apply & Undo) across all text inputs. Desktop Ada adds offline typo quick-fix, right-click menu, Ctrl+G AI grammar check, and Abc✓ button across all 6 text inputs (zero extra installs)."
     }
   ],
   "notes": [

@@ -2022,6 +2022,95 @@ app.patch("/api/idea-notes/:id", async (req, res) => {
   }
 });
 
+// Spelling & grammar proofreading helper (preserves voice, names, code, URLs, emojis)
+app.post("/api/proofread", async (req, res) => {
+  try {
+    const rawText = typeof req.body?.text === "string" ? req.body.text : "";
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      return res.status(400).json({ success: false, error: "Text is required" });
+    }
+    if (trimmed.length > 4000) {
+      return res.status(400).json({ success: false, error: "Text is too long (max 4,000 characters)" });
+    }
+
+    const client = getGeminiClient();
+    const fastModels = Array.from(new Set(["gemini-3.5-flash-lite", ...MODERN_FLASH_MODELS]));
+    const systemPrompt = [
+      "You are a fast, friendly spelling and grammar checker.",
+      "Fix ONLY clear spelling errors, typos, obvious grammar errors, missing apostrophes, and awkward punctuation.",
+      "Keep the writer's casual tone, meaning, slang (like lol, lmao, ngl, tbh, gonna, wanna), proper names (Doc, Ada, Tux, Tux Jr., PokéRogue, CUA, Firestore, GitHub, SQLite, Gemini, Work Ada, Desktop Ada), emojis, URLs, file paths, and anything inside backticks or code unchanged.",
+      "Return ONLY valid JSON with this exact shape:",
+      '{"corrected":"...","summary":"short 1-line summary or Looks clean!","issues":[{"original":"...","suggestion":"...","type":"spelling|grammar|punctuation"}]}',
+      "If nothing needs fixing, set corrected equal to the exact input text, summary to 'Looks clean!', and issues to [].",
+      "Do not rewrite sentences unnecessarily or make casual text sound robotic.",
+    ].join("\n");
+
+    const { text: rawOut } = await generateContentWithFallback(
+      client,
+      fastModels,
+      {
+        contents: trimmed,
+        config: {
+          systemInstruction: systemPrompt,
+          responseMimeType: "application/json",
+          maxOutputTokens: 1024,
+        },
+      },
+      "Proofread"
+    );
+
+    const cleanedJson = String(rawOut || "")
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+
+    let parsed: any = null;
+    try {
+      parsed = JSON.parse(cleanedJson);
+    } catch {
+      return res.status(502).json({ success: false, error: "Could not parse proofread result" });
+    }
+
+    const correctedRaw = typeof parsed?.corrected === "string" ? parsed.corrected : rawText;
+    const corrected = correctedRaw.trim() ? correctedRaw.trim() : trimmed;
+    const changed = corrected !== trimmed;
+    const issues = Array.isArray(parsed?.issues)
+      ? parsed.issues
+          .slice(0, 12)
+          .filter((it: any) => it && typeof it === "object" && typeof it.original === "string" && typeof it.suggestion === "string")
+          .map((it: any) => {
+            const rawType = String(it.type || "spelling").toLowerCase();
+            const safeType = rawType === "grammar" || rawType === "punctuation" ? rawType : "spelling";
+            return {
+              original: it.original.slice(0, 120),
+              suggestion: it.suggestion.slice(0, 120),
+              type: safeType,
+            };
+          })
+      : [];
+    const summary =
+      typeof parsed?.summary === "string" && parsed.summary.trim()
+        ? parsed.summary.trim().slice(0, 180)
+        : changed
+          ? `Fixed ${issues.length || 1} spelling/grammar item${issues.length === 1 ? "" : "s"}.`
+          : "Looks clean!";
+
+    return res.json({
+      success: true,
+      original: trimmed,
+      corrected,
+      changed,
+      summary,
+      issues,
+    });
+  } catch (err: any) {
+    console.error("POST /api/proofread error:", err);
+    return res.status(500).json({ success: false, error: err?.message || "Proofread failed" });
+  }
+});
+
 app.delete("/api/idea-notes/:id", async (req, res) => {
   try {
     const noteId = cleanNoteText(req.params.id, 80, false);

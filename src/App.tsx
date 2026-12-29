@@ -5,6 +5,7 @@ import SparkSanctuary from "./components/SparkSanctuary";
 import ProjectCanvas from "./components/ProjectCanvas";
 import HfyStoriesPlayer from "./components/HfyStoriesPlayer";
 import GamesArcade from "./components/GamesArcade";
+import SpellGrammarAssistant from "./components/SpellGrammarAssistant";
 import { MessageSquareHeart, Layers, Flame, Headphones, Gamepad2, Users } from "lucide-react";
 
 export default function App() {
@@ -175,6 +176,7 @@ export default function App() {
           <ProjectCanvas />
         )}
       </main>
+      <SpellGrammarAssistant />
     </div>
   );
 }

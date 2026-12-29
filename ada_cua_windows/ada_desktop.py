@@ -3456,6 +3456,275 @@ def format_bridge_memory_prompt(bridge: dict, include_desktop_recent: bool = Fal
     return "\n\n".join(parts)
 
 
+_COMMON_TYPO_MAP: dict[str, str] = {
+    "teh": "the",
+    "hte": "the",
+    "adn": "and",
+    "nad": "and",
+    "taht": "that",
+    "tath": "that",
+    "wich": "which",
+    "whihc": "which",
+    "waht": "what",
+    "whta": "what",
+    "jsut": "just",
+    "jstu": "just",
+    "becuase": "because",
+    "beacuse": "because",
+    "bcz": "because",
+    "recieve": "receive",
+    "recieved": "received",
+    "beleive": "believe",
+    "belive": "believe",
+    "acheive": "achieve",
+    "seperate": "separate",
+    "definately": "definitely",
+    "definatly": "definitely",
+    "definetly": "definitely",
+    "occured": "occurred",
+    "occuring": "occurring",
+    "untill": "until",
+    "tommorow": "tomorrow",
+    "tomorow": "tomorrow",
+    "goverment": "government",
+    "enviroment": "environment",
+    "restaraunt": "restaurant",
+    "thier": "their",
+    "wierd": "weird",
+    "freind": "friend",
+    "frend": "friend",
+    "pepole": "people",
+    "poeple": "people",
+    "intalled": "installed",
+    "instaled": "installed",
+    "promts": "prompts",
+    "promt": "prompt",
+    "somthing": "something",
+    "somethign": "something",
+    "everythign": "everything",
+    "anythign": "anything",
+    "nothign": "nothing",
+    "dont": "don't",
+    "cant": "can't",
+    "wont": "won't",
+    "didnt": "didn't",
+    "doesnt": "doesn't",
+    "isnt": "isn't",
+    "arent": "aren't",
+    "wasnt": "wasn't",
+    "werent": "weren't",
+    "havent": "haven't",
+    "hasnt": "hasn't",
+    "hadnt": "hadn't",
+    "wouldnt": "wouldn't",
+    "couldnt": "couldn't",
+    "shouldnt": "shouldn't",
+    "im": "I'm",
+    "ive": "I've",
+    "youre": "you're",
+    "theyre": "they're",
+    "thats": "that's",
+    "whats": "what's",
+    "theres": "there's",
+    "heres": "here's",
+    "wheres": "where's",
+    "hes": "he's",
+    "shes": "she's",
+    "alot": "a lot",
+    "abbout": "about",
+    "abotu": "about",
+    "abuot": "about",
+    "againt": "against",
+    "agian": "again",
+    "amke": "make",
+    "mkae": "make",
+    "beter": "better",
+    "bettr": "better",
+    "coudl": "could",
+    "shoudl": "should",
+    "woudl": "would",
+    "dificult": "difficult",
+    "diffrent": "different",
+    "exacly": "exactly",
+    "firts": "first",
+    "frist": "first",
+    "form": "form",
+    "gerat": "great",
+    "grea": "great",
+    "happpy": "happy",
+    "hlep": "help",
+    "knwo": "know",
+    "konw": "know",
+    "liek": "like",
+    "littel": "little",
+    "loook": "look",
+    "mroe": "more",
+    "neccesary": "necessary",
+    "necesary": "necessary",
+    "opnion": "opinion",
+    "otehr": "other",
+    "paly": "play",
+    "probaly": "probably",
+    "probly": "probably",
+    "progam": "program",
+    "queston": "question",
+    "realy": "really",
+    "rly": "really",
+    "remeber": "remember",
+    "rememeber": "remember",
+    "scren": "screen",
+    "screeen": "screen",
+    "sentance": "sentence",
+    "shwo": "show",
+    "simlar": "similar",
+    "speling": "spelling",
+    "speeling": "spelling",
+    "grammer": "grammar",
+    "gramar": "grammar",
+    "stuf": "stuff",
+    "sucess": "success",
+    "suprise": "surprise",
+    "tahnk": "thank",
+    "tahnks": "thanks",
+    "thansk": "thanks",
+    "thign": "thing",
+    "thinks": "thinks",
+    "thoguh": "though",
+    "tihs": "this",
+    "tiem": "time",
+    "truely": "truly",
+    "tyep": "type",
+    "typos": "typos",
+    "useing": "using",
+    "usng": "using",
+    "veryy": "very",
+    "wrok": "work",
+    "writting": "writing",
+    "yuo": "you",
+    "yuor": "your",
+    "wrking": "working",
+    "msg": "msg",
+    "gmae": "game",
+    "gaem": "game",
+    "plae": "play",
+    "chekc": "check",
+    "chcek": "check",
+    "upgarde": "upgrade",
+    "upgardes": "upgrades",
+    "mesage": "message",
+    "procces": "process",
+    "acess": "access",
+    "addres": "address",
+    "begining": "beginning",
+    "calender": "calendar",
+    "commitee": "committee",
+    "embarass": "embarrass",
+    "foriegn": "foreign",
+    "garentee": "guarantee",
+    "happend": "happened",
+    "immediatly": "immediately",
+    "independant": "independent",
+    "knowlege": "knowledge",
+    "languge": "language",
+    "lisence": "license",
+    "maintenence": "maintenance",
+    "noticable": "noticeable",
+    "posible": "possible",
+    "preffer": "prefer",
+    "publically": "publicly",
+    "rythm": "rhythm",
+    "sucessful": "successful",
+    "threshhold": "threshold",
+    "whos": "who's",
+    "doesnt'": "doesn't",
+    "dont'": "don't",
+}
+
+_PROOFREAD_SYSTEM_PROMPT = (
+    "You are a fast, friendly spelling and grammar checker.\n"
+    "Fix ONLY clear spelling errors, typos, obvious grammar errors, missing apostrophes, and awkward punctuation.\n"
+    "Keep the writer's casual tone, meaning, slang (like lol, lmao, ngl, tbh, gonna, wanna), "
+    "proper names (Doc, Ada, Tux, Tux Jr., PokéRogue, CUA, Firestore, GitHub, SQLite, Gemini, Work Ada, Desktop Ada), "
+    "emojis, URLs, file paths, and anything inside backticks or code unchanged.\n"
+    "Return ONLY valid JSON with this exact shape:\n"
+    '{"corrected":"...","summary":"short 1-line summary or Looks clean!","issues":[{"original":"...","suggestion":"...","type":"spelling|grammar|punctuation"}]}\n'
+    "If nothing needs fixing, set corrected equal to the exact input text, summary to 'Looks clean!', and issues to [].\n"
+    "Do not rewrite sentences unnecessarily or make casual text sound robotic."
+)
+
+
+def quick_fix_typos(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Instant offline typo & missing-apostrophe fixer. Preserves URLs, backticks, and casing."""
+    if not text:
+        return text, []
+    fixes: list[tuple[str, str]] = []
+    # Split out protected spans: URLs and backtick code
+    parts = re.split(r"(`[^`]*`|https?://\S+)", text)
+    out_parts: list[str] = []
+
+    def _replace_word(match: re.Match) -> str:
+        word = match.group(0)
+        low = word.lower()
+        repl = _COMMON_TYPO_MAP.get(low)
+        if not repl or repl.lower() == low:
+            return word
+        if word.isupper() and len(word) > 1 and repl.isalpha():
+            final = repl.upper()
+        elif word[0].isupper() and repl[0].islower():
+            final = repl[0].upper() + repl[1:]
+        else:
+            final = repl
+        if final != word:
+            fixes.append((word, final))
+        return final
+
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out_parts.append(part)
+        else:
+            out_parts.append(re.sub(r"\b[A-Za-z]+\b", _replace_word, part))
+    return "".join(out_parts), fixes
+
+
+def _parse_proofread_json(raw_out: str, original_text: str) -> dict | None:
+    cleaned = str(raw_out or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    corrected_raw = parsed.get("corrected")
+    corrected = corrected_raw.strip() if isinstance(corrected_raw, str) and corrected_raw.strip() else original_text.strip()
+    orig_trimmed = original_text.strip()
+    changed = corrected != orig_trimmed
+    raw_issues = parsed.get("issues")
+    issues: list[dict] = []
+    if isinstance(raw_issues, list):
+        for it in raw_issues[:10]:
+            if isinstance(it, dict) and isinstance(it.get("original"), str) and isinstance(it.get("suggestion"), str):
+                t = str(it.get("type") or "spelling").lower()
+                if t not in ("spelling", "grammar", "punctuation"):
+                    t = "spelling"
+                issues.append({
+                    "original": it["original"][:120],
+                    "suggestion": it["suggestion"][:120],
+                    "type": t,
+                })
+    summary = str(parsed.get("summary") or "").strip()[:180]
+    if not summary:
+        summary = f"Fixed {len(issues) or 1} item(s)." if changed else "Looks clean!"
+    return {
+        "original": orig_trimmed,
+        "corrected": corrected,
+        "changed": changed,
+        "summary": summary,
+        "issues": issues,
+    }
+
+
 class AdaDesktopApp:
     def __init__(self, root: tk.Tk):
         ensure_local_data_files()
@@ -3483,6 +3752,9 @@ class AdaDesktopApp:
 
         self.cua_running = False
         self.cua_stop_event = threading.Event()
+        self._proofread_undo: dict[int, str] = {}
+        self._proofread_busy = False
+        self._proofread_pending: dict | None = None
         self.watch_running = False
         self.watch_stop_event = threading.Event()
         self._help_paused = False
@@ -3933,6 +4205,7 @@ class AdaDesktopApp:
         self.help_entry = ttk.Entry(help_input_row, font=("Segoe UI", 9))
         self.help_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
         self.help_entry.bind("<Return>", lambda _e: self._resume_from_help(save_tip=True))
+        self._attach_proofread_to_entry(self.help_entry, inline=False)
 
         ttk.Checkbutton(
             help_input_row,
@@ -4036,8 +4309,9 @@ class AdaDesktopApp:
         entry_row.pack(fill=tk.X)
 
         self.msg_entry = ttk.Entry(entry_row, font=("Segoe UI", 10))
-        self.msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=3)
+        self.msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=3)
         self.msg_entry.bind("<Return>", lambda _e: self.send_chat())
+        self._attach_proofread_to_entry(self.msg_entry, inline=True)
 
         self.send_btn = ttk.Button(
             entry_row,
@@ -4045,6 +4319,43 @@ class AdaDesktopApp:
             command=self.send_chat,
         )
         self.send_btn.pack(side=tk.RIGHT)
+
+        self.spell_btn = ttk.Button(
+            entry_row,
+            text="Abc✓",
+            width=5,
+            command=lambda: self._run_proofread_for_entry(self.msg_entry, inline=True),
+        )
+        self.spell_btn.pack(side=tk.RIGHT, padx=(0, 4))
+
+        # Hidden inline Spelling & Grammar preview bar (shown only during active check)
+        self.proofread_bar = ttk.Frame(input_card, padding=(4, 4, 4, 0))
+        self.proofread_status_lbl = ttk.Label(
+            self.proofread_bar,
+            text="",
+            font=("Segoe UI", 8),
+            wraplength=540,
+            justify=tk.LEFT,
+        )
+        self.proofread_status_lbl.pack(fill=tk.X, pady=(0, 3))
+        pr_btn_row = ttk.Frame(self.proofread_bar)
+        pr_btn_row.pack(fill=tk.X)
+        self.proofread_apply_btn = ttk.Button(
+            pr_btn_row,
+            text="Apply Fix",
+            command=self._apply_inline_proofread,
+        )
+        self.proofread_apply_btn.pack(side=tk.LEFT)
+        self.proofread_undo_btn = ttk.Button(
+            pr_btn_row,
+            text="Undo",
+            command=lambda: self._undo_proofread_for_entry(self.msg_entry),
+        )
+        ttk.Button(
+            pr_btn_row,
+            text="Keep Mine",
+            command=self._hide_inline_proofread,
+        ).pack(side=tk.RIGHT)
 
         # CUA Game Control Panel
         cua_card = ttk.LabelFrame(self._chat_view, text="Desktop Hands (CUA · F12 Stops)", padding=8)
@@ -4107,6 +4418,7 @@ class AdaDesktopApp:
         self.goal_entry = ttk.Entry(cua_bot, font=("Segoe UI", 9))
         self.goal_entry.insert(0, "Play cleanly and help Doc toward the goal.")
         self.goal_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=2)
+        self._attach_proofread_to_entry(self.goal_entry, inline=False)
 
         self.cua_btn = ttk.Button(
             cua_bot,
@@ -6052,6 +6364,7 @@ class AdaDesktopApp:
         new_mem_var = tk.StringVar()
         mem_entry = ttk.Entry(add_row, textvariable=new_mem_var, font=("Segoe UI", 9))
         mem_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self._attach_proofread_to_entry(mem_entry, inline=False)
 
         def add_mem(_ev=None):
             val = new_mem_var.get().strip()
@@ -6167,6 +6480,7 @@ class AdaDesktopApp:
         new_tip_var = tk.StringVar()
         tip_entry = ttk.Entry(add_row, textvariable=new_tip_var, font=("Segoe UI", 9))
         tip_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self._attach_proofread_to_entry(tip_entry, inline=False)
 
         def add_tip(_ev=None):
             tip = new_tip_var.get().strip()
@@ -6517,6 +6831,7 @@ class AdaDesktopApp:
         msg_var = tk.StringVar()
         c_entry = ttk.Entry(input_row, textvariable=msg_var, font=("Segoe UI", 9))
         c_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self._attach_proofread_to_entry(c_entry, inline=False)
 
         def send_doc_council(_ev=None):
             txt = msg_var.get().strip()
@@ -6904,6 +7219,244 @@ class AdaDesktopApp:
         done_evt.wait(timeout=1.5)
         return bool(ok_box.get("ok"))
 
+    def _set_entry_text(self, entry, new_text: str):
+        try:
+            entry.delete(0, tk.END)
+            entry.insert(0, new_text)
+            entry.icursor(tk.END)
+            entry.focus_set()
+        except Exception:
+            pass
+
+    def _undo_proofread_for_entry(self, entry):
+        prev = self._proofread_undo.pop(id(entry), None)
+        if prev is not None:
+            self._set_entry_text(entry, prev)
+        self._hide_inline_proofread()
+
+    def _hide_inline_proofread(self):
+        self._proofread_pending = None
+        try:
+            self.proofread_bar.pack_forget()
+        except Exception:
+            pass
+
+    def _apply_inline_proofread(self):
+        pending = self._proofread_pending
+        if not pending:
+            self._hide_inline_proofread()
+            return
+        entry = pending["entry"]
+        corrected = pending["corrected"]
+        current = entry.get()
+        if current != corrected:
+            self._proofread_undo[id(entry)] = current
+            self._set_entry_text(entry, corrected)
+        self._proofread_pending = None
+        self.proofread_status_lbl.configure(text="Applied fix! (Right-click -> Undo Last Fix anytime.)")
+        try:
+            self.proofread_apply_btn.pack_forget()
+            self.proofread_undo_btn.pack(side=tk.LEFT, padx=(0, 6))
+        except Exception:
+            pass
+
+    def _quick_spell_fix_entry(self, entry, inline: bool = False):
+        raw = entry.get()
+        if not raw.strip():
+            return
+        fixed, fixes = quick_fix_typos(raw)
+        if fixed == raw or not fixes:
+            if inline:
+                self._show_inline_proofread_result(entry, {
+                    "corrected": raw.strip(),
+                    "changed": False,
+                    "summary": "No common typos found! Press Ctrl+G for full AI grammar check.",
+                    "issues": [],
+                })
+            else:
+                self._append_system("Quick Spell Check: no common typos found (press Ctrl+G for full grammar check).")
+            return
+        self._proofread_undo[id(entry)] = raw
+        self._set_entry_text(entry, fixed)
+        pairs = ", ".join(f"{a}→{b}" for a, b in fixes[:6])
+        if inline:
+            self.proofread_status_lbl.configure(text=f"Quick fixed: {pairs}")
+            try:
+                self.proofread_apply_btn.pack_forget()
+                self.proofread_undo_btn.pack(side=tk.LEFT, padx=(0, 6))
+                self.proofread_bar.pack(fill=tk.X, pady=(6, 0))
+            except Exception:
+                pass
+        else:
+            self._append_system(f"Quick Spell Fix: {pairs}")
+
+    def _show_inline_proofread_result(self, entry, result: dict):
+        changed = bool(result.get("changed"))
+        summary = result.get("summary") or ("Fix ready." if changed else "Looks clean!")
+        corrected = result.get("corrected") or entry.get()
+        issues = result.get("issues") or []
+        if changed:
+            tags = ", ".join(f"{it['original']}→{it['suggestion']}" for it in issues[:6])
+            msg = f"{summary}\nSuggested: {corrected}" + (f"\n({tags})" if tags else "")
+            self._proofread_pending = {"entry": entry, "corrected": corrected}
+            try:
+                self.proofread_undo_btn.pack_forget()
+                self.proofread_apply_btn.pack(side=tk.LEFT, padx=(0, 6))
+            except Exception:
+                pass
+        else:
+            self._proofread_pending = None
+            msg = f"✓ {summary}"
+            try:
+                self.proofread_apply_btn.pack_forget()
+                self.proofread_undo_btn.pack_forget()
+            except Exception:
+                pass
+        self.proofread_status_lbl.configure(text=msg)
+        self.proofread_bar.pack(fill=tk.X, pady=(6, 0))
+
+    def _show_popup_proofread_result(self, entry, result: dict):
+        changed = bool(result.get("changed"))
+        summary = result.get("summary") or ("Fix ready." if changed else "Looks clean!")
+        corrected = result.get("corrected") or entry.get()
+        issues = result.get("issues") or []
+        if not changed:
+            self._append_system(f"Spelling & Grammar: {summary}")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Spelling & Grammar Check")
+        win.transient(self.root)
+        win.resizable(True, False)
+        win.geometry("460x210")
+        wrap = ttk.Frame(win, padding=12)
+        wrap.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(wrap, text=summary, font=("Segoe UI", 9, "bold")).pack(anchor=tk.W, pady=(0, 6))
+        box = tk.Text(wrap, height=4, wrap=tk.WORD, font=("Segoe UI", 9))
+        box.insert("1.0", corrected)
+        box.configure(state=tk.DISABLED)
+        box.pack(fill=tk.X, pady=(0, 6))
+        if issues:
+            tags = ", ".join(f"{it['original']}→{it['suggestion']}" for it in issues[:6])
+            ttk.Label(wrap, text=tags, font=("Segoe UI", 8), wraplength=430).pack(anchor=tk.W, pady=(0, 8))
+        brow = ttk.Frame(wrap)
+        brow.pack(fill=tk.X)
+
+        def _apply():
+            self._proofread_undo[id(entry)] = entry.get()
+            self._set_entry_text(entry, corrected)
+            win.destroy()
+
+        ttk.Button(brow, text="Apply Fix", command=_apply).pack(side=tk.LEFT)
+        ttk.Button(brow, text="Keep Mine", command=win.destroy).pack(side=tk.RIGHT)
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+    def _run_proofread_for_entry(self, entry, inline: bool = False):
+        if self._proofread_busy:
+            return
+        raw = entry.get().strip()
+        if len(raw) < 2:
+            return
+        if inline:
+            self.proofread_status_lbl.configure(text="Checking spelling & grammar...")
+            try:
+                self.proofread_apply_btn.pack_forget()
+                self.proofread_undo_btn.pack_forget()
+                self.proofread_bar.pack(fill=tk.X, pady=(6, 0))
+            except Exception:
+                pass
+
+        # If no API key or client configured yet, run instant offline typo fixer
+        if not self.client:
+            fixed, fixes = quick_fix_typos(raw)
+            res = {
+                "original": raw,
+                "corrected": fixed,
+                "changed": fixed != raw,
+                "summary": (
+                    f"Offline quick-fix found {len(fixes)} typo(s)." if fixes
+                    else "Offline check found no common typos! Add an API key for full AI grammar check."
+                ),
+                "issues": [{"original": a, "suggestion": b, "type": "spelling"} for a, b in fixes[:8]],
+            }
+            if inline:
+                self._show_inline_proofread_result(entry, res)
+            else:
+                self._show_popup_proofread_result(entry, res)
+            return
+
+        self._proofread_busy = True
+
+        def _worker():
+            result = None
+            try:
+                out = self._generate_with_fallback(
+                    raw,
+                    _PROOFREAD_SYSTEM_PROMPT,
+                    json_mode=True,
+                    prefer_chat_pool=True,
+                )
+                result = _parse_proofread_json(out, raw)
+            except Exception:
+                result = None
+            if result is None:
+                fixed, fixes = quick_fix_typos(raw)
+                result = {
+                    "original": raw,
+                    "corrected": fixed,
+                    "changed": fixed != raw,
+                    "summary": (
+                        f"Quick offline fix found {len(fixes)} typo(s)." if fixes
+                        else "Offline check found no common typos."
+                    ),
+                    "issues": [{"original": a, "suggestion": b, "type": "spelling"} for a, b in fixes[:8]],
+                }
+
+            def _done():
+                self._proofread_busy = False
+                try:
+                    if not entry.winfo_exists():
+                        return
+                except Exception:
+                    return
+                if inline:
+                    self._show_inline_proofread_result(entry, result)
+                else:
+                    self._show_popup_proofread_result(entry, result)
+
+            self.root.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _attach_proofread_to_entry(self, entry, inline: bool = False):
+        def _show_menu(event):
+            menu = tk.Menu(entry, tearoff=0)
+            menu.add_command(label="Cut", command=lambda: entry.event_generate("<<Cut>>"))
+            menu.add_command(label="Copy", command=lambda: entry.event_generate("<<Copy>>"))
+            menu.add_command(label="Paste", command=lambda: entry.event_generate("<<Paste>>"))
+            menu.add_command(label="Select All", command=lambda: entry.selection_range(0, tk.END))
+            menu.add_separator()
+            menu.add_command(
+                label="Quick Fix Spelling (Offline)",
+                command=lambda: self._quick_spell_fix_entry(entry, inline=inline),
+            )
+            menu.add_command(
+                label="Check Spelling & Grammar (Ctrl+G)",
+                command=lambda: self._run_proofread_for_entry(entry, inline=inline),
+            )
+            if id(entry) in self._proofread_undo:
+                menu.add_command(
+                    label="Undo Last Fix",
+                    command=lambda: self._undo_proofread_for_entry(entry),
+                )
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+
+        entry.bind("<Button-3>", _show_menu, add="+")
+        entry.bind("<Control-g>", lambda _e: (self._run_proofread_for_entry(entry, inline=inline), "break")[1], add="+")
+        entry.bind("<Control-G>", lambda _e: (self._run_proofread_for_entry(entry, inline=inline), "break")[1], add="+")
+
     def _generate_with_fallback(
         self,
         contents,
@@ -7148,6 +7701,7 @@ class AdaDesktopApp:
                 "- Idea Notes: Doc can say 'make a note' to save an idea straight to Firestore (sanctuary-memories/ada-idea-notes) and Work Ada's archived notes file.\n"
                 "- CUA Vision-to-Action + Reward Learner: Built into Desktop Ada (_cua_worker) with game-window cropping, auto-refocus, HD capture for PokéRogue/Chess/Chat, multi-step action chaining (up to 4), before/after stall frame comparison, pixel-diff reward learning saved in SQLite (cua_action_scores), DirectInput, Playbook tips, low-nag self-recovery, and F12 stop.\n"
                 "- Memory: Fast SQLite FTS5 archive, automatic daily recaps, date-aware yesterday/last-night recall, and cached past 'find' results all run locally in AdaData.\n"
+                "- Spelling & Grammar Check: Live everywhere in Desktop Ada (right-click any input, press Ctrl+G, or click Abc✓ next to Send) with instant offline typo fixing + Gemini grammar check and Undo.\n"
                 "- Games Lounge in the web app has 7 games (Frontier Defense, Chess vs. Ada, Texas Hold'em, Cozy Blackjack, Four-in-a-Row, Tic-Tac-Toe, Fish Hunt).\n"
             )
 
