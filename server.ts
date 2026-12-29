@@ -258,12 +258,19 @@ function getFirestoreBridgeUrl(): string | null {
   return getFirestoreSanctuaryDocUrl("ada-shared-bridge");
 }
 
+interface AdaCouncilLink {
+  title: string;
+  url: string;
+}
+
 interface AdaCouncilMessage {
   id: string;
   sender: "doc" | "work_ada" | "website_ada" | "desktop_ada" | "spark";
   senderLabel: string;
   text: string;
   time: string;
+  links?: AdaCouncilLink[];
+  images?: string[];
 }
 
 interface AdaCouncilData {
@@ -310,6 +317,50 @@ function defaultCouncilLabel(sender: AdaCouncilMessage["sender"]): string {
   return "Doc";
 }
 
+function sanitizeCouncilUrl(raw: any): string {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 600);
+  if (!cleaned) return "";
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
+function sanitizeCouncilLinks(raw: any): AdaCouncilLink[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: AdaCouncilLink[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const url = sanitizeCouncilUrl((item as any).url);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    const titleRaw = typeof (item as any).title === "string" ? (item as any).title : "";
+    const title = titleRaw.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 90) || url;
+    out.push({ title, url });
+    if (out.length >= 5) break;
+  }
+  return out;
+}
+
+function sanitizeCouncilImages(raw: any): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const url = sanitizeCouncilUrl(item);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    out.push(url);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
 function normalizeCouncilMessages(raw: any): AdaCouncilMessage[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -317,19 +368,24 @@ function normalizeCouncilMessages(raw: any): AdaCouncilMessage[] {
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const text = typeof item.text === "string" ? item.text.trim().slice(0, 1200) : "";
-    if (!text) continue;
+    const links = sanitizeCouncilLinks(item.links);
+    const images = sanitizeCouncilImages(item.images);
+    if (!text && !links.length && !images.length) continue;
     const sender = sanitizeCouncilSender(item.sender);
     const time = typeof item.time === "string" && item.time ? item.time : new Date().toISOString();
     const id = typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, 80) : `${sender}-${time}-${out.length}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    out.push({
+    const msg: AdaCouncilMessage = {
       id,
       sender,
       senderLabel: typeof item.senderLabel === "string" && item.senderLabel.trim() ? item.senderLabel.trim().slice(0, 40) : defaultCouncilLabel(sender),
       text,
       time,
-    });
+    };
+    if (links.length) msg.links = links;
+    if (images.length) msg.images = images;
+    out.push(msg);
   }
   out.sort((a, b) => a.time.localeCompare(b.time));
   return out.slice(-40);
@@ -387,13 +443,23 @@ async function syncCouncilWithFirestoreRest(pushLocal = false, replaceMessages =
       const docJson: any = await resp.json();
       const fields = docJson?.fields || {};
       const fsMsgs = normalizeCouncilMessages(
-        (fields.messages?.arrayValue?.values || []).map((v: any) => ({
-          id: v?.mapValue?.fields?.id?.stringValue || "",
-          sender: v?.mapValue?.fields?.sender?.stringValue || "doc",
-          senderLabel: v?.mapValue?.fields?.senderLabel?.stringValue || "",
-          text: v?.mapValue?.fields?.text?.stringValue || "",
-          time: v?.mapValue?.fields?.time?.stringValue || "",
-        }))
+        (fields.messages?.arrayValue?.values || []).map((v: any) => {
+          const mf = v?.mapValue?.fields || {};
+          const rawLinks = (mf.links?.arrayValue?.values || []).map((lv: any) => ({
+            title: lv?.mapValue?.fields?.title?.stringValue || "",
+            url: lv?.mapValue?.fields?.url?.stringValue || "",
+          }));
+          const rawImages = (mf.images?.arrayValue?.values || []).map((iv: any) => iv?.stringValue || "");
+          return {
+            id: mf.id?.stringValue || "",
+            sender: mf.sender?.stringValue || "doc",
+            senderLabel: mf.senderLabel?.stringValue || "",
+            text: mf.text?.stringValue || "",
+            time: mf.time?.stringValue || "",
+            links: rawLinks,
+            images: rawImages,
+          };
+        })
       );
       const fsHeartbeat = fields.desktopHeartbeatAt?.stringValue || "";
       const fsRound = fields.pendingRoundId?.stringValue || "";
@@ -426,17 +492,37 @@ async function syncCouncilWithFirestoreRest(pushLocal = false, replaceMessages =
           desktopHeartbeatAt: { stringValue: merged.desktopHeartbeatAt },
           messages: {
             arrayValue: {
-              values: merged.messages.map((m) => ({
-                mapValue: {
-                  fields: {
-                    id: { stringValue: m.id },
-                    sender: { stringValue: m.sender },
-                    senderLabel: { stringValue: m.senderLabel },
-                    text: { stringValue: m.text },
-                    time: { stringValue: m.time },
-                  },
-                },
-              })),
+              values: merged.messages.map((m) => {
+                const msgFields: Record<string, any> = {
+                  id: { stringValue: m.id },
+                  sender: { stringValue: m.sender },
+                  senderLabel: { stringValue: m.senderLabel },
+                  text: { stringValue: m.text },
+                  time: { stringValue: m.time },
+                };
+                if (m.links && m.links.length > 0) {
+                  msgFields.links = {
+                    arrayValue: {
+                      values: m.links.map((lk) => ({
+                        mapValue: {
+                          fields: {
+                            title: { stringValue: lk.title },
+                            url: { stringValue: lk.url },
+                          },
+                        },
+                      })),
+                    },
+                  };
+                }
+                if (m.images && m.images.length > 0) {
+                  msgFields.images = {
+                    arrayValue: {
+                      values: m.images.map((imgUrl) => ({ stringValue: imgUrl })),
+                    },
+                  };
+                }
+                return { mapValue: { fields: msgFields } };
+              }),
             },
           },
         },
@@ -1443,13 +1529,15 @@ app.post("/api/ada-council/post", async (req, res) => {
   try {
     const body = req.body && typeof req.body === "object" ? req.body : {};
     const text = typeof body.text === "string" ? body.text.trim().slice(0, 1200) : "";
+    const links = sanitizeCouncilLinks(body.links);
+    const images = sanitizeCouncilImages(body.images);
     const sender = sanitizeCouncilSender(body.sender);
     const rawPing = body.pingDesktop === undefined
       ? (sender === "doc" && relaySession.active)
       : Boolean(body.pingDesktop);
 
-    if (!text && !rawPing) {
-      return res.status(400).json({ success: false, error: "Message text is required" });
+    if (!text && !links.length && !images.length && !rawPing) {
+      return res.status(400).json({ success: false, error: "Message text, link, or image is required" });
     }
 
     const current = await syncCouncilWithFirestoreRest(false);
@@ -1472,7 +1560,7 @@ app.post("/api/ada-council/post", async (req, res) => {
 
     const nextMessages = [...current.messages];
     let added: AdaCouncilMessage | null = null;
-    if (text) {
+    if (text || links.length || images.length) {
       added = {
         id: `${sender}-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
         sender,
@@ -1482,6 +1570,8 @@ app.post("/api/ada-council/post", async (req, res) => {
         text,
         time: new Date(nowMs).toISOString(),
       };
+      if (links.length) added.links = links;
+      if (images.length) added.images = images;
       nextMessages.push(added);
     }
 

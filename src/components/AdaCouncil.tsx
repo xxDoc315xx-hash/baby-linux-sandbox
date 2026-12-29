@@ -10,9 +10,16 @@ import {
   Power,
   Square,
   RefreshCw,
+  ExternalLink,
+  Image as ImageIcon,
 } from "lucide-react";
 
 type RelaySender = "doc" | "work_ada" | "website_ada" | "desktop_ada" | "spark";
+
+interface RelayLink {
+  title: string;
+  url: string;
+}
 
 interface RelayMessage {
   id: string;
@@ -20,6 +27,83 @@ interface RelayMessage {
   senderLabel: string;
   text: string;
   time: string;
+  links?: RelayLink[];
+  images?: string[];
+}
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function urlHostLabel(raw: string): string {
+  try {
+    return new URL(raw).hostname.replace(/^www\./i, "");
+  } catch {
+    return "";
+  }
+}
+
+function renderTextWithLinks(text: string): React.ReactNode {
+  const urlRe = /(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/gi;
+  const parts = text.split(urlRe);
+  return parts.map((part, idx) => {
+    if (idx % 2 === 1 && isSafeHttpUrl(part)) {
+      return (
+        <a
+          key={idx}
+          href={part}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-sky-300 hover:text-sky-200 underline decoration-sky-500/60 underline-offset-2 break-all"
+        >
+          {part}
+        </a>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+const RelayImageCard: React.FC<{ url: string }> = ({ url }) => {
+  const [failed, setFailed] = useState(false);
+  if (!isSafeHttpUrl(url)) return null;
+  if (failed) {
+    return (
+      <a
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-stone-950/70 border border-stone-700/70 hover:border-sky-500/60 text-xs text-sky-300 hover:text-sky-200 transition-colors"
+      >
+        <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate max-w-[200px]">Open image ({urlHostLabel(url) || "link"})</span>
+        <ExternalLink className="w-3 h-3 shrink-0 opacity-75" />
+      </a>
+    );
+  }
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="group block overflow-hidden rounded-xl border border-stone-700/70 bg-stone-950/60 hover:border-sky-400/70 transition-colors max-w-[260px]"
+      title="Open full image in a new tab"
+    >
+      <img
+        src={url}
+        alt={`Shared from ${urlHostLabel(url) || "the web"}`}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className="block max-h-52 w-full object-cover group-hover:opacity-95 transition-opacity"
+      />
+    </a>
+  );
 }
 
 interface RelaySessionInfo {
@@ -403,9 +487,41 @@ export default function AdaCouncil() {
                   {formatTime(msg.time)}
                 </span>
               </div>
-              <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
-                {msg.text}
-              </p>
+              {msg.text && (
+                <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+                  {renderTextWithLinks(msg.text)}
+                </p>
+              )}
+
+              {Array.isArray(msg.images) && msg.images.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {msg.images.filter(isSafeHttpUrl).slice(0, 4).map((imgUrl, idx) => (
+                    <RelayImageCard key={`${msg.id}-img-${idx}`} url={imgUrl} />
+                  ))}
+                </div>
+              )}
+
+              {Array.isArray(msg.links) && msg.links.length > 0 && (
+                <div className="mt-2 flex flex-col gap-1.5">
+                  {msg.links.filter((lk) => lk && isSafeHttpUrl(lk.url)).slice(0, 5).map((lk, idx) => (
+                    <a
+                      key={`${msg.id}-lk-${idx}`}
+                      href={lk.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-stone-950/65 border border-stone-700/70 hover:border-sky-500/70 text-xs transition-colors group"
+                    >
+                      <span className="min-w-0 truncate text-sky-300 group-hover:text-sky-200 font-medium">
+                        {lk.title || lk.url}
+                      </span>
+                      <span className="flex items-center gap-1 shrink-0 text-[10px] text-stone-400">
+                        {urlHostLabel(lk.url)}
+                        <ExternalLink className="w-3 h-3" />
+                      </span>
+                    </a>
+                  ))}
+                </div>
+              )}
             </div>
           );
         })}

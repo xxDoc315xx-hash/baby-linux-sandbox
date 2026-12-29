@@ -2167,13 +2167,34 @@ def fetch_ada_council() -> dict:
             txt = (mf.get("text") or {}).get("stringValue", "").strip()
             if not txt:
                 continue
-            msgs.append({
+            raw_links = []
+            for lv in (mf.get("links") or {}).get("arrayValue", {}).get("values", []):
+                lf = (lv or {}).get("mapValue", {}).get("fields", {})
+                l_url = (lf.get("url") or {}).get("stringValue", "").strip()
+                if l_url.startswith("https://") or l_url.startswith("http://"):
+                    raw_links.append({
+                        "title": (lf.get("title") or {}).get("stringValue", "").strip()[:90] or l_url,
+                        "url": l_url[:600],
+                    })
+            raw_images = [
+                u for u in (
+                    ((iv or {}).get("stringValue", "").strip())
+                    for iv in (mf.get("images") or {}).get("arrayValue", {}).get("values", [])
+                )
+                if u.startswith("https://") or u.startswith("http://")
+            ][:4]
+            item = {
                 "id": (mf.get("id") or {}).get("stringValue", ""),
                 "sender": (mf.get("sender") or {}).get("stringValue", "doc"),
                 "senderLabel": (mf.get("senderLabel") or {}).get("stringValue", "Ada"),
                 "text": txt,
                 "time": (mf.get("time") or {}).get("stringValue", ""),
-            })
+            }
+            if raw_links:
+                item["links"] = raw_links[:5]
+            if raw_images:
+                item["images"] = raw_images
+            msgs.append(item)
         return {
             "updatedAt": (fields.get("updatedAt") or {}).get("stringValue", ""),
             "pendingRoundId": (fields.get("pendingRoundId") or {}).get("stringValue", ""),
@@ -2200,9 +2221,40 @@ def send_council_heartbeat(clear_pending: bool = False):
         pass
 
 
-def post_council_message(sender: str, sender_label: str, text: str, clear_pending: bool = True) -> dict:
+def post_council_message(
+    sender: str,
+    sender_label: str,
+    text: str,
+    clear_pending: bool = True,
+    links: list[dict] | None = None,
+    images: list[str] | None = None,
+) -> dict:
     clean = (text or "").strip()[:1200]
-    if not clean:
+    clean_links = []
+    seen_l = set()
+    for lk in (links or []):
+        if not isinstance(lk, dict):
+            continue
+        l_url = str(lk.get("url") or "").strip()[:600]
+        if not (l_url.startswith("https://") or l_url.startswith("http://")) or l_url in seen_l:
+            continue
+        seen_l.add(l_url)
+        l_title = str(lk.get("title") or l_url).strip()[:90]
+        clean_links.append({"title": l_title, "url": l_url})
+        if len(clean_links) >= 5:
+            break
+    clean_images = []
+    seen_i = set()
+    for img in (images or []):
+        i_url = str(img or "").strip()[:600]
+        if not (i_url.startswith("https://") or i_url.startswith("http://")) or i_url in seen_i:
+            continue
+        seen_i.add(i_url)
+        clean_images.append(i_url)
+        if len(clean_images) >= 4:
+            break
+
+    if not clean and not clean_links and not clean_images:
         return fetch_ada_council()
     current = fetch_ada_council()
     msgs = list(current.get("messages", []))
@@ -2214,27 +2266,49 @@ def post_council_message(sender: str, sender_label: str, text: str, clear_pendin
         "text": clean,
         "time": ts,
     }
+    if clean_links:
+        new_msg["links"] = clean_links
+    if clean_images:
+        new_msg["images"] = clean_images
     msgs.append(new_msg)
     msgs = msgs[-40:]
+
+    def _encode_msg(idx: int, m: dict) -> dict:
+        mf = {
+            "id": _fs_str(m.get("id") or f"{m.get('sender', 'doc')}-{idx}"),
+            "sender": _fs_str(m.get("sender") or "doc"),
+            "senderLabel": _fs_str(m.get("senderLabel") or "Ada"),
+            "text": _fs_str(m.get("text") or ""),
+            "time": _fs_str(m.get("time") or ts),
+        }
+        m_links = [lk for lk in (m.get("links") or []) if isinstance(lk, dict) and str(lk.get("url") or "").startswith(("https://", "http://"))][:5]
+        if m_links:
+            mf["links"] = {
+                "arrayValue": {
+                    "values": [
+                        {
+                            "mapValue": {
+                                "fields": {
+                                    "title": _fs_str(str(lk.get("title") or lk.get("url"))[:90]),
+                                    "url": _fs_str(str(lk.get("url"))[:600]),
+                                }
+                            }
+                        }
+                        for lk in m_links
+                    ]
+                }
+            }
+        m_imgs = [u for u in (m.get("images") or []) if isinstance(u, str) and u.startswith(("https://", "http://"))][:4]
+        if m_imgs:
+            mf["images"] = {"arrayValue": {"values": [_fs_str(u[:600]) for u in m_imgs]}}
+        return {"mapValue": {"fields": mf}}
+
     payload_fields = {
         "updatedAt": _fs_str(ts),
         "desktopHeartbeatAt": _fs_str(ts),
         "messages": {
             "arrayValue": {
-                "values": [
-                    {
-                        "mapValue": {
-                            "fields": {
-                                "id": _fs_str(m.get("id") or f"{m.get('sender', 'doc')}-{idx}"),
-                                "sender": _fs_str(m.get("sender") or "doc"),
-                                "senderLabel": _fs_str(m.get("senderLabel") or "Ada"),
-                                "text": _fs_str(m.get("text") or ""),
-                                "time": _fs_str(m.get("time") or ts),
-                            }
-                        }
-                    }
-                    for idx, m in enumerate(msgs)
-                ]
+                "values": [_encode_msg(idx, m) for idx, m in enumerate(msgs)]
             }
         },
     }
@@ -2449,6 +2523,8 @@ class AdaDesktopApp:
         self._council_refresh_cb = None
         self._slm_view_refresh_cb = None
         self._link_counter = 0
+        self._last_web_sources: list[dict] = []
+        self._last_web_images: list[str] = []
         self._build_ui()
         self._apply_theme()
 
@@ -5313,7 +5389,10 @@ class AdaDesktopApp:
         def render_msgs(msgs: list[dict] | None):
             if not isinstance(msgs, list) or not self._view_alive(page, "council"):
                 return
-            sig = "|".join(f"{m.get('id', '')}:{len(m.get('text', ''))}" for m in msgs)
+            sig = "|".join(
+                f"{m.get('id', '')}:{len(m.get('text', ''))}:{len(m.get('links') or [])}:{len(m.get('images') or [])}"
+                for m in msgs
+            )
             if sig == last_rendered_sig[0]:
                 return
             last_rendered_sig[0] = sig
@@ -5327,7 +5406,15 @@ class AdaDesktopApp:
                     tag = sender if sender in ("doc", "work_ada", "website_ada", "desktop_ada", "spark") else "work_ada"
                     label = m.get("senderLabel") or "Ada"
                     feed_box.insert(tk.END, f"{label}: ", tag)
-                    feed_box.insert(tk.END, f"{m.get('text', '').strip()}\n\n", "body")
+                    feed_box.insert(tk.END, f"{m.get('text', '').strip()}\n", "body")
+                    m_links = m.get("links") or []
+                    m_imgs = m.get("images") or []
+                    if m_links:
+                        titles = ", ".join(str(lk.get("title") or lk.get("url"))[:45] for lk in m_links[:5])
+                        feed_box.insert(tk.END, f"  Links ({len(m_links)}): {titles}\n", "body")
+                    if m_imgs:
+                        feed_box.insert(tk.END, f"  Images ({len(m_imgs)}): open Ada Relay tab on website to preview\n", "body")
+                    feed_box.insert(tk.END, "\n", "body")
             feed_box.see(tk.END)
             feed_box.configure(state=tk.DISABLED)
 
@@ -5597,13 +5684,27 @@ class AdaDesktopApp:
                 if total >= 180000:
                     break
             raw = b"".join(chunks).decode(resp.encoding or "utf-8", errors="ignore")
+            img_url = ""
+            m_img = re.search(
+                r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+                raw,
+                flags=re.IGNORECASE,
+            ) or re.search(
+                r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']',
+                raw,
+                flags=re.IGNORECASE,
+            )
+            if m_img:
+                cand = urllib.parse.urljoin(resp.url, html.unescape(m_img.group(1)).strip())
+                if cand.startswith(("https://", "http://")) and cls._is_safe_public_url(cand):
+                    img_url = cand[:600]
             raw = re.sub(r"<!--.*?-->", " ", raw, flags=re.DOTALL)
             raw = re.sub(r"<(script|style|noscript|svg|header|footer|nav)\b[^>]*>.*?</\1>", " ", raw, flags=re.IGNORECASE | re.DOTALL)
             text = html.unescape(re.sub(r"<[^>]+>", " ", raw))
             text = re.sub(r"\s+", " ", text).strip()
-            return text[:max_chars]
+            return text[:max_chars], img_url
         except Exception:
-            return ""
+            return "", ""
 
     @classmethod
     def _search_web_snippets_free(cls, query: str, max_results: int = 5, read_top_pages: bool = False, excerpt_chars: int = 1800) -> list[dict]:
@@ -5669,9 +5770,15 @@ class AdaDesktopApp:
             return results
         if read_top_pages and results:
             for item in results[:2]:
-                excerpt = cls._fetch_page_excerpt(item["url"], max_chars=excerpt_chars)
+                res_pair = cls._fetch_page_excerpt(item["url"], max_chars=excerpt_chars)
+                if isinstance(res_pair, tuple):
+                    excerpt, img_url = res_pair
+                else:
+                    excerpt, img_url = res_pair, ""
                 if excerpt:
                     item["excerpt"] = excerpt
+                if img_url:
+                    item["image"] = img_url
         return results
 
     def _call_single_model(
@@ -6225,6 +6332,57 @@ class AdaDesktopApp:
                 if clean_mem and append_local_memory(clean_mem):
                     saved_mems.append(clean_mem)
 
+            if web_sources:
+                self._last_web_sources = [
+                    {"title": str(s.get("title") or s.get("url") or "")[:90], "url": str(s.get("url") or "")[:600]}
+                    for s in web_sources
+                    if str(s.get("url") or "").startswith(("https://", "http://"))
+                ][:5]
+                found_imgs = []
+                for s in web_sources:
+                    iu = str(s.get("image") or "").strip()
+                    if iu.startswith(("https://", "http://")) and iu not in found_imgs:
+                        found_imgs.append(iu[:600])
+                self._last_web_images = found_imgs[:4]
+
+            wants_relay_share = bool(
+                re.search(r"\b(?:post|share|send)\b.{0,30}\b(?:relay|council|work\s*ada)\b", msg.lower())
+            )
+            shared_to_relay_note = ""
+            if wants_relay_share:
+                share_links = list(self._last_web_sources[:5]) if (web_sources or self._last_web_sources) else []
+                share_images = list(self._last_web_images[:4]) if (web_sources or self._last_web_images) else []
+                # Include any direct image/http URLs Doc pasted in the message
+                for raw_u in re.findall(r"https?://[^\s<>()]+", msg):
+                    clean_u = raw_u.rstrip(".,;:!?'\"")[:600]
+                    if re.search(r"\.(?:png|jpe?g|webp|gif)(?:\?|$)", clean_u, flags=re.IGNORECASE):
+                        if clean_u not in share_images and len(share_images) < 4:
+                            share_images.append(clean_u)
+                    elif all(lk.get("url") != clean_u for lk in share_links) and len(share_links) < 5:
+                        share_links.append({"title": clean_u[:70], "url": clean_u})
+                if web_sources:
+                    share_text = reply
+                else:
+                    share_text = f"Sharing my latest find for Doc: {reply}" if (share_links or share_images) else reply
+                try:
+                    updated_c = post_council_message(
+                        "desktop_ada",
+                        "Desktop Ada",
+                        share_text,
+                        clear_pending=False,
+                        links=share_links,
+                        images=share_images,
+                    )
+                    self.ui_queue.put(("council_refresh", updated_c.get("messages", [])))
+                    parts_tag = []
+                    if share_links:
+                        parts_tag.append(f"{len(share_links)} link(s)")
+                    if share_images:
+                        parts_tag.append(f"{len(share_images)} image(s)")
+                    shared_to_relay_note = "Posted to Ada Relay" + (f" ({', '.join(parts_tag)})" if parts_tag else "") + "!"
+                except Exception as relay_err:
+                    shared_to_relay_note = f"Could not post to Ada Relay: {str(relay_err)[:100]}"
+
             turn_ts = now_iso()
             with _chat_hist_lock:
                 self.chat_history.append({"role": "user", "text": msg, "time": turn_ts})
@@ -6232,6 +6390,8 @@ class AdaDesktopApp:
                 save_local_chat_history(self.chat_history)
 
             self.ui_queue.put(("chat", ("Ada", reply, web_sources)))
+            if shared_to_relay_note:
+                self.ui_queue.put(("sys", shared_to_relay_note))
             for tip in saved_tips:
                 self.ui_queue.put(("sys", f"Playbook learned from Doc ({active_profile}): {tip}"))
             for mem in saved_mems:
