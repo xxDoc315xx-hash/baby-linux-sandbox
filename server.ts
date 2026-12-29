@@ -1,6 +1,7 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import JSZip from "jszip";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import dotenv from "dotenv";
@@ -1663,6 +1664,260 @@ app.post("/api/ada-council/round", async (_req, res) => {
     success: false,
     error: "Fake API personas are disabled. Use Work Ada (Relay) session toggle or post via /api/ada-council/post.",
   });
+});
+
+// ---------------------------------------------------------------------------
+// Idea Notes Handoff (Desktop Ada -> Firestore sanctuary-memories/ada-idea-notes -> Work Ada)
+// Strictly on-demand: zero background polling.
+// ---------------------------------------------------------------------------
+type IdeaNoteStatus = "open" | "done" | "parked";
+
+interface IdeaNote {
+  id: string;
+  createdAt: string;
+  title: string;
+  summary: string;
+  context: string;
+  status: IdeaNoteStatus;
+  source: string;
+}
+
+const MAX_IDEA_NOTES = 30;
+const ALLOWED_IDEA_NOTE_STATUSES = new Set<IdeaNoteStatus>(["open", "done", "parked"]);
+
+function sanitizeIdeaNoteStatus(raw: unknown): IdeaNoteStatus {
+  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return ALLOWED_IDEA_NOTE_STATUSES.has(val as IdeaNoteStatus) ? (val as IdeaNoteStatus) : "open";
+}
+
+function sanitizeIdeaNoteSource(raw: unknown): string {
+  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (val === "desktop_ada" || val === "work_ada" || val === "doc") return val;
+  return "desktop_ada";
+}
+
+function cleanNoteText(raw: unknown, maxLen: number, keepNewlines = false): string {
+  if (typeof raw !== "string") return "";
+  const stripped = keepNewlines
+    ? raw.replace(/[\u0000-\u0009\u000B-\u001F\u007F]/g, "").replace(/\r\n?/g, "\n")
+    : raw.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ");
+  return stripped.trim().slice(0, maxLen);
+}
+
+function deriveNoteTitle(summary: string, fallback = "Untitled Idea"): string {
+  const clean = cleanNoteText(summary, 200, false);
+  if (!clean) return fallback;
+  const firstSentence = clean.split(/(?<=[.!?])\s+/)[0] || clean;
+  if (firstSentence.length <= 80) return firstSentence;
+  const clipped = firstSentence.slice(0, 77);
+  const lastSpace = clipped.lastIndexOf(" ");
+  return `${(lastSpace > 40 ? clipped.slice(0, lastSpace) : clipped).trim()}...`;
+}
+
+function normalizeIdeaNotes(raw: unknown): IdeaNote[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: IdeaNote[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const summary = cleanNoteText(obj.summary, 400, false);
+    const title = cleanNoteText(obj.title, 120, false) || deriveNoteTitle(summary);
+    if (!title && !summary) continue;
+    const createdAtRaw = typeof obj.createdAt === "string" ? obj.createdAt.trim() : "";
+    const createdAt = createdAtRaw && !Number.isNaN(Date.parse(createdAtRaw))
+      ? new Date(createdAtRaw).toISOString()
+      : new Date().toISOString();
+    const idRaw = cleanNoteText(obj.id, 80, false);
+    const id = idRaw || `note-${Date.now()}-${out.length}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      createdAt,
+      title,
+      summary: summary || title,
+      context: cleanNoteText(obj.context, 1400, true),
+      status: sanitizeIdeaNoteStatus(obj.status),
+      source: sanitizeIdeaNoteSource(obj.source),
+    });
+  }
+  out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  return out.slice(-MAX_IDEA_NOTES);
+}
+
+function decodeFirestoreIdeaNotesDoc(json: any): { updatedAt: string; notes: IdeaNote[] } {
+  const fields = json?.fields || {};
+  const updatedAt = typeof fields?.updatedAt?.stringValue === "string" ? fields.updatedAt.stringValue : "";
+  const rawValues = fields?.notes?.arrayValue?.values;
+  const decoded: any[] = [];
+  if (Array.isArray(rawValues)) {
+    for (const v of rawValues) {
+      const mf = v?.mapValue?.fields;
+      if (!mf || typeof mf !== "object") continue;
+      decoded.push({
+        id: mf?.id?.stringValue || "",
+        createdAt: mf?.createdAt?.stringValue || "",
+        title: mf?.title?.stringValue || "",
+        summary: mf?.summary?.stringValue || "",
+        context: mf?.context?.stringValue || "",
+        status: mf?.status?.stringValue || "open",
+        source: mf?.source?.stringValue || "desktop_ada",
+      });
+    }
+  }
+  return { updatedAt, notes: normalizeIdeaNotes(decoded) };
+}
+
+async function fetchIdeaNotesFromFirestore(): Promise<{ updatedAt: string; notes: IdeaNote[] }> {
+  const url = getFirestoreSanctuaryDocUrl("ada-idea-notes");
+  if (!url) {
+    throw new Error("Firestore config is unavailable");
+  }
+  const resp = await fetch(url, { method: "GET", signal: AbortSignal.timeout(5000) });
+  if (resp.status === 404) {
+    return { updatedAt: "", notes: [] };
+  }
+  if (!resp.ok) {
+    throw new Error(`Firestore read failed (HTTP ${resp.status})`);
+  }
+  const json = await resp.json();
+  return decodeFirestoreIdeaNotesDoc(json);
+}
+
+async function saveIdeaNotesToFirestore(notes: IdeaNote[]): Promise<{ updatedAt: string; notes: IdeaNote[] }> {
+  const url = getFirestoreSanctuaryDocUrl("ada-idea-notes");
+  if (!url) {
+    throw new Error("Firestore config is unavailable");
+  }
+  const cleanNotes = normalizeIdeaNotes(notes);
+  const updatedAt = new Date().toISOString();
+  const payload = {
+    fields: {
+      updatedAt: { stringValue: updatedAt },
+      notes: {
+        arrayValue: {
+          values: cleanNotes.map((n) => ({
+            mapValue: {
+              fields: {
+                id: { stringValue: n.id },
+                createdAt: { stringValue: n.createdAt },
+                title: { stringValue: n.title },
+                summary: { stringValue: n.summary },
+                context: { stringValue: n.context },
+                status: { stringValue: n.status },
+                source: { stringValue: n.source },
+              },
+            },
+          })),
+        },
+      },
+    },
+  };
+  const patchUrl = `${url}?updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=notes`;
+  const resp = await fetch(patchUrl, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!resp.ok) {
+    throw new Error(`Firestore save failed (HTTP ${resp.status})`);
+  }
+  return { updatedAt, notes: cleanNotes };
+}
+
+app.get("/api/idea-notes", async (_req, res) => {
+  try {
+    const data = await fetchIdeaNotesFromFirestore();
+    return res.json({ success: true, ...data });
+  } catch (err: any) {
+    console.error("GET /api/idea-notes error:", err);
+    return res.status(502).json({ success: false, error: err?.message || "Failed to read idea notes" });
+  }
+});
+
+app.post("/api/idea-notes", async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const summary = cleanNoteText(body.summary, 400, false);
+    const title = cleanNoteText(body.title, 120, false) || deriveNoteTitle(summary);
+    if (!title || !summary) {
+      return res.status(400).json({ success: false, error: "Note requires a title or summary" });
+    }
+    const context = cleanNoteText(body.context, 1400, true);
+    const source = sanitizeIdeaNoteSource(body.source);
+    const status = sanitizeIdeaNoteStatus(body.status);
+    const current = await fetchIdeaNotesFromFirestore();
+    const note: IdeaNote = {
+      id: `note-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+      createdAt: new Date().toISOString(),
+      title,
+      summary,
+      context,
+      status,
+      source,
+    };
+    const saved = await saveIdeaNotesToFirestore([...current.notes, note]);
+    return res.status(201).json({ success: true, note, ...saved });
+  } catch (err: any) {
+    console.error("POST /api/idea-notes error:", err);
+    return res.status(502).json({ success: false, error: err?.message || "Failed to save idea note" });
+  }
+});
+
+app.patch("/api/idea-notes/:id", async (req, res) => {
+  try {
+    const noteId = cleanNoteText(req.params.id, 80, false);
+    if (!noteId) {
+      return res.status(400).json({ success: false, error: "Invalid note id" });
+    }
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const current = await fetchIdeaNotesFromFirestore();
+    const idx = current.notes.findIndex((n) => n.id === noteId);
+    if (idx === -1) {
+      return res.status(404).json({ success: false, error: "Idea note not found" });
+    }
+    const existing = current.notes[idx];
+    const hasStatus = typeof body.status === "string" && ALLOWED_IDEA_NOTE_STATUSES.has(body.status.trim().toLowerCase() as IdeaNoteStatus);
+    const nextSummary = typeof body.summary === "string" ? cleanNoteText(body.summary, 400, false) : existing.summary;
+    const nextTitle = typeof body.title === "string" ? cleanNoteText(body.title, 120, false) : existing.title;
+    if (!hasStatus && typeof body.summary !== "string" && typeof body.title !== "string") {
+      return res.status(400).json({ success: false, error: "No valid fields to update" });
+    }
+    const updated: IdeaNote = {
+      ...existing,
+      status: hasStatus ? sanitizeIdeaNoteStatus(body.status) : existing.status,
+      title: nextTitle || existing.title,
+      summary: nextSummary || existing.summary,
+    };
+    const nextNotes = [...current.notes];
+    nextNotes[idx] = updated;
+    const saved = await saveIdeaNotesToFirestore(nextNotes);
+    return res.json({ success: true, note: updated, ...saved });
+  } catch (err: any) {
+    console.error("PATCH /api/idea-notes/:id error:", err);
+    return res.status(502).json({ success: false, error: err?.message || "Failed to update idea note" });
+  }
+});
+
+app.delete("/api/idea-notes/:id", async (req, res) => {
+  try {
+    const noteId = cleanNoteText(req.params.id, 80, false);
+    if (!noteId) {
+      return res.status(400).json({ success: false, error: "Invalid note id" });
+    }
+    const current = await fetchIdeaNotesFromFirestore();
+    const nextNotes = current.notes.filter((n) => n.id !== noteId);
+    if (nextNotes.length === current.notes.length) {
+      return res.status(404).json({ success: false, error: "Idea note not found" });
+    }
+    const saved = await saveIdeaNotesToFirestore(nextNotes);
+    return res.json({ success: true, deletedId: noteId, ...saved });
+  } catch (err: any) {
+    console.error("DELETE /api/idea-notes/:id error:", err);
+    return res.status(502).json({ success: false, error: err?.message || "Failed to delete idea note" });
+  }
 });
 
 app.post("/api/ada-council/clear", async (_req, res) => {

@@ -24,6 +24,7 @@ import threading
 import time
 import tkinter as tk
 import urllib.parse
+import uuid
 import webbrowser
 import zipfile
 from datetime import datetime, timezone
@@ -92,6 +93,10 @@ FIRESTORE_INBOX_URL = (
 FIRESTORE_COUNCIL_URL = (
     f"https://firestore.googleapis.com/v1/projects/{FIRESTORE_PROJECT}"
     f"/databases/{FIRESTORE_DB}/documents/sanctuary-memories/ada-council"
+)
+FIRESTORE_IDEA_NOTES_URL = (
+    f"https://firestore.googleapis.com/v1/projects/{FIRESTORE_PROJECT}"
+    f"/databases/{FIRESTORE_DB}/documents/sanctuary-memories/ada-idea-notes"
 )
 
 CHAT_MODEL_CANDIDATES = [
@@ -2327,6 +2332,150 @@ def post_council_message(
         "desktopHeartbeatAt": ts,
         "messages": msgs,
     }
+
+
+MAX_IDEA_NOTES = 30
+_IDEA_NOTE_TRIGGER_RE = re.compile(
+    r"\b(?:make\s+(?:a\s+)?note|take\s+a\s+note|save\s+a\s+note|note\s+this|note\s+that|save\s+this\s+idea|write\s+this\s+down\s+for\s+work\s*ada)\b",
+    flags=re.IGNORECASE,
+)
+_IDEA_NOTE_NEG_RE = re.compile(
+    r"\b(?:don't|dont|do\s+not|didn't|did\s+not|never)\s+(?:make|take|save|note|write)\b",
+    flags=re.IGNORECASE,
+)
+_IDEA_NOTE_EXPLICIT_RE = re.compile(
+    r"\b(?:make\s+(?:a\s+)?note|take\s+a\s+note|save\s+a\s+note|note\s+this|note\s+that|save\s+this\s+idea|write\s+this\s+down\s+for\s+work\s*ada)\s*[:\-]\s*(.+)$",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+
+
+def _derive_idea_note_title(summary: str, fallback: str = "Untitled Idea") -> str:
+    clean = re.sub(r"[\x00-\x1f\x7f]+", " ", str(summary or ""))
+    clean = re.sub(r"\s+", " ", clean).strip()[:200]
+    if not clean:
+        return fallback
+    first_sentence = re.split(r"(?<=[.!?])\s+", clean, maxsplit=1)[0] or clean
+    if len(first_sentence) <= 80:
+        return first_sentence
+    clipped = first_sentence[:77]
+    last_space = clipped.rfind(" ")
+    return ((clipped[:last_space] if last_space > 40 else clipped).strip()) + "..."
+
+
+def _should_save_idea_note(text: str) -> tuple[bool, str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return False, ""
+    if _IDEA_NOTE_NEG_RE.search(raw):
+        return False, ""
+    if not _IDEA_NOTE_TRIGGER_RE.search(raw):
+        return False, ""
+    m = _IDEA_NOTE_EXPLICIT_RE.search(raw)
+    explicit = re.sub(r"\s+", " ", m.group(1)).strip()[:400] if m else ""
+    return True, explicit
+
+
+def fetch_idea_notes() -> tuple[bool, list[dict], str]:
+    try:
+        resp = requests.get(FIRESTORE_IDEA_NOTES_URL, timeout=5.0)
+        if resp.status_code == 404:
+            return True, [], ""
+        if resp.status_code != 200:
+            return False, [], f"HTTP {resp.status_code}"
+        fields = (resp.json() or {}).get("fields", {})
+        notes: list[dict] = []
+        for v in (fields.get("notes") or {}).get("arrayValue", {}).get("values", []):
+            mf = (v or {}).get("mapValue", {}).get("fields", {})
+            if not isinstance(mf, dict):
+                continue
+            summary = (mf.get("summary") or {}).get("stringValue", "").strip()[:400]
+            title = (mf.get("title") or {}).get("stringValue", "").strip()[:120] or _derive_idea_note_title(summary)
+            if not title and not summary:
+                continue
+            status = (mf.get("status") or {}).get("stringValue", "open").strip().lower()
+            if status not in ("open", "done", "parked"):
+                status = "open"
+            notes.append({
+                "id": (mf.get("id") or {}).get("stringValue", "").strip()[:80],
+                "createdAt": (mf.get("createdAt") or {}).get("stringValue", "").strip(),
+                "title": title,
+                "summary": summary or title,
+                "context": (mf.get("context") or {}).get("stringValue", "").strip()[:1400],
+                "status": status,
+                "source": (mf.get("source") or {}).get("stringValue", "desktop_ada").strip() or "desktop_ada",
+            })
+        return True, notes[-MAX_IDEA_NOTES:], ""
+    except Exception as err:
+        return False, [], str(err)[:120]
+
+
+def save_idea_note(
+    title: str,
+    summary: str,
+    context: str,
+    source: str = "desktop_ada",
+) -> tuple[bool, dict | str]:
+    clean_summary = re.sub(r"[\x00-\x1f\x7f]+", " ", str(summary or ""))
+    clean_summary = re.sub(r"\s+", " ", clean_summary).strip()[:400]
+    clean_title = re.sub(r"[\x00-\x1f\x7f]+", " ", str(title or ""))
+    clean_title = re.sub(r"\s+", " ", clean_title).strip()[:120] or _derive_idea_note_title(clean_summary)
+    if not clean_summary:
+        clean_summary = clean_title
+    if not clean_title:
+        return False, "Empty note"
+    clean_context = re.sub(r"[\x00-\x09\x0b-\x1f\x7f]+", "", str(context or "")).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(clean_context) > 1400:
+        clean_context = clean_context[-1400:].lstrip()
+
+    ok, existing, fetch_err = fetch_idea_notes()
+    if not ok:
+        return False, f"Could not read existing notes ({fetch_err})"
+
+    ts = now_iso()
+    note = {
+        "id": f"note-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}",
+        "createdAt": ts,
+        "title": clean_title,
+        "summary": clean_summary,
+        "context": clean_context,
+        "status": "open",
+        "source": source if source in ("desktop_ada", "work_ada", "doc") else "desktop_ada",
+    }
+    notes = (list(existing) + [note])[-MAX_IDEA_NOTES:]
+
+    def _encode_note(idx: int, n: dict) -> dict:
+        return {
+            "mapValue": {
+                "fields": {
+                    "id": _fs_str(str(n.get("id") or f"note-{idx}")[:80]),
+                    "createdAt": _fs_str(str(n.get("createdAt") or ts)),
+                    "title": _fs_str(str(n.get("title") or "Untitled Idea")[:120]),
+                    "summary": _fs_str(str(n.get("summary") or "")[:400]),
+                    "context": _fs_str(str(n.get("context") or "")[:1400]),
+                    "status": _fs_str(n.get("status") if n.get("status") in ("open", "done", "parked") else "open"),
+                    "source": _fs_str(n.get("source") if n.get("source") in ("desktop_ada", "work_ada", "doc") else "desktop_ada"),
+                }
+            }
+        }
+
+    payload = {
+        "fields": {
+            "updatedAt": _fs_str(ts),
+            "notes": {
+                "arrayValue": {
+                    "values": [_encode_note(i, n) for i, n in enumerate(notes)]
+                }
+            },
+        }
+    }
+    try:
+        patch_url = f"{FIRESTORE_IDEA_NOTES_URL}?updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=notes"
+        resp = requests.patch(patch_url, json=payload, timeout=5.0)
+        if resp.status_code != 200:
+            return False, f"HTTP {resp.status_code}"
+        return True, note
+    except Exception as err:
+        return False, str(err)[:120]
 
 
 def push_playbook_to_work_ada() -> tuple[int, int]:
@@ -6121,9 +6270,14 @@ class AdaDesktopApp:
 
             today_str = datetime.now().strftime("%B %d, %Y")
             wants_web_search = self._should_auto_web_search(msg)
+            wants_idea_note, explicit_idea_text = _should_save_idea_note(msg)
             search_tone_rule = (
                 f"- WEB SEARCH MODE (Today is {today_str}): Doc is asking for live/searchable info. Base all prices, specs, availability, and dates strictly on your live web search results — NEVER quote old prices from training memory or invent specs/URLs. If no live sources are provided, say plainly that you couldn't verify current prices right now.\n"
                 if wants_web_search else ""
+            )
+            idea_note_rule = (
+                "\n- IDEA NOTE REQUEST: Doc wants to save the idea you are discussing for Work Ada. Quietly include one [[IDEA_NOTE: <clear concise summary of the idea, under 280 chars>]] tag at the end of your reply. Do NOT pretend the Firestore save already succeeded — the app prints the real confirmation right after your reply."
+                if wants_idea_note else ""
             )
 
             system_instruction = (
@@ -6143,6 +6297,7 @@ class AdaDesktopApp:
                 "HIDDEN TAGS (NEVER MENTION TAGS IN TEXT):\n"
                 "- Quietly include up to one [[MEMORY: <short natural factual note under 180 chars>]] whenever Doc asks you to remember something OR shares a genuinely meaningful preference, moment, or detail worth keeping (for example: 'Doc said he thinks my avatar is cute'). Never save mundane chit-chat.\n"
                 f"- Active game profile is '{active_profile}'. Only add [[PLAYBOOK: <short rule under 160 chars>]] if Doc explicitly teaches a game control or menu rule."
+                + idea_note_rule
                 + playbook_txt
                 + local_memories_txt
                 + archive_txt
@@ -6182,6 +6337,7 @@ class AdaDesktopApp:
                 local_system = (
                     "You are Desktop Ada — Doc's warm, genuine companion running offline on his Windows PC (named after Ada Lovelace). "
                     "Reply in 1 to 4 natural sentences in plain conversational English, no markdown essays, always call him Doc, never invent fake files, and answer directly without internal thinking."
+                    + idea_note_rule
                     + (f"\n{playbook_txt}" if playbook_txt else "")
                     + local_mems_short
                 )
@@ -6395,6 +6551,43 @@ class AdaDesktopApp:
                 if clean_mem and append_local_memory(clean_mem):
                     saved_mems.append(clean_mem)
 
+            idea_tags_from_chat = re.findall(r"\[\[IDEA_NOTE:\s*(.+?)\]\]", reply, flags=re.IGNORECASE | re.DOTALL)
+            reply = re.sub(r"\[\[IDEA_NOTE:\s*.+?\]\]", "", reply, flags=re.IGNORECASE | re.DOTALL).strip()
+
+            idea_note_status = ""
+            if wants_idea_note:
+                tagged_summary = re.sub(r"\s+", " ", idea_tags_from_chat[0]).strip()[:400] if idea_tags_from_chat else ""
+                fallback_summary = ""
+                for h in reversed(live_snapshot):
+                    if h.get("role") == "user":
+                        cand = re.sub(r"\s+", " ", str(h.get("text") or "")).strip()
+                        if cand and not cand.startswith("[Oops:") and len(cand) >= 12 and not _IDEA_NOTE_TRIGGER_RE.search(cand):
+                            fallback_summary = cand[:400]
+                            break
+                note_summary = (explicit_idea_text or tagged_summary or fallback_summary or msg).strip()[:400]
+                note_title = _derive_idea_note_title(note_summary)
+                ctx_lines: list[str] = []
+                for h in live_snapshot[-4:]:
+                    h_txt = re.sub(r"\s+", " ", str(h.get("text") or "")).strip()
+                    if not h_txt or h_txt.startswith("[Oops:"):
+                        continue
+                    who = "Doc" if h.get("role") == "user" else "Ada"
+                    ctx_lines.append(f"{who}: {h_txt[:240]}")
+                cur_msg_line = re.sub(r"\s+", " ", msg).strip()[:240]
+                if cur_msg_line:
+                    ctx_lines.append(f"Doc: {cur_msg_line}")
+                cur_rep_line = re.sub(r"\s+", " ", reply).strip()[:240]
+                if cur_rep_line:
+                    ctx_lines.append(f"Ada: {cur_rep_line}")
+                while len(ctx_lines) > 1 and len("\n".join(ctx_lines)) > 1400:
+                    ctx_lines.pop(0)
+                note_context = "\n".join(ctx_lines)[:1400]
+                ok_note, res_note = save_idea_note(note_title, note_summary, note_context, source="desktop_ada")
+                if ok_note and isinstance(res_note, dict):
+                    idea_note_status = f"[Saved Idea Note for Work Ada: {res_note.get('title', note_title)}]"
+                else:
+                    idea_note_status = f"[Could not save Idea Note to Firestore: {res_note}]"
+
             if web_sources:
                 self._last_web_sources = [
                     {"title": str(s.get("title") or s.get("url") or "")[:90], "url": str(s.get("url") or "")[:600]}
@@ -6460,6 +6653,8 @@ class AdaDesktopApp:
                 save_local_chat_history(self.chat_history)
 
             self.ui_queue.put(("chat", ("Ada", reply, web_sources)))
+            if idea_note_status:
+                self.ui_queue.put(("sys", idea_note_status))
             if shared_to_relay_note:
                 self.ui_queue.put(("sys", shared_to_relay_note))
             for tip in saved_tips:
