@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-29T03:53:03.879434Z",
+  "notes": [
+    {
+      "id": "note-1798516383879-c36c56",
+      "createdAt": "2026-12-29T03:53:03.879Z",
+      "title": "Testing the new notepad system to verify note creation, formatting, and...",
+      "summary": "Testing the new notepad system to verify note creation, formatting, and local persistence.",
+      "context": "Doc: lol you are nicer to me when work ada is around\nAda: Or maybe I'm just feeling extra cooperative because we actually managed to fix a bug without you trying to break the API for once. Though, if Work Ada's setting a good example over in AI Studio, I suppose I can try to keep up.\nDoc: rdy to test?\nAda: Born ready, Doc. Lay it on me—what are we testing first?\nDoc: make a note test\nAda: Let's do it. Hit me with whatever text you want to drop in, and let's see if the new notepad system catches it clean.",
+      "status": "open",
+      "source": "desktop_ada"
+    }
+  ]
+}

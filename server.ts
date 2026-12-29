@@ -1684,6 +1684,8 @@ interface IdeaNote {
 
 const MAX_IDEA_NOTES = 30;
 const ALLOWED_IDEA_NOTE_STATUSES = new Set<IdeaNoteStatus>(["open", "done", "parked"]);
+const BUNDLE_IDEA_NOTES_FILE = path.join(process.cwd(), "shared_memory", "idea_notes.json");
+const IDEA_NOTES_FILE = process.env.VERCEL ? "/tmp/idea_notes.json" : BUNDLE_IDEA_NOTES_FILE;
 
 function sanitizeIdeaNoteStatus(raw: unknown): IdeaNoteStatus {
   const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
@@ -1714,7 +1716,7 @@ function deriveNoteTitle(summary: string, fallback = "Untitled Idea"): string {
   return `${(lastSpace > 40 ? clipped.slice(0, lastSpace) : clipped).trim()}...`;
 }
 
-function normalizeIdeaNotes(raw: unknown): IdeaNote[] {
+function normalizeIdeaNotes(raw: unknown, limit?: number): IdeaNote[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: IdeaNote[] = [];
@@ -1743,7 +1745,75 @@ function normalizeIdeaNotes(raw: unknown): IdeaNote[] {
     });
   }
   out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  return out.slice(-MAX_IDEA_NOTES);
+  return typeof limit === "number" && limit > 0 ? out.slice(-limit) : out;
+}
+
+function readIdeaNotesArchive(): { updatedAt: string; notes: IdeaNote[] } {
+  try {
+    if (fs.existsSync(IDEA_NOTES_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(IDEA_NOTES_FILE, "utf-8"));
+      return {
+        updatedAt: typeof parsed?.updatedAt === "string" ? parsed.updatedAt : "",
+        notes: normalizeIdeaNotes(parsed?.notes),
+      };
+    }
+  } catch (e) {
+    console.warn("Could not read shared_memory/idea_notes.json:", e);
+  }
+  return { updatedAt: "", notes: [] };
+}
+
+function writeIdeaNotesArchive(notes: IdeaNote[], updatedAt?: string): { updatedAt: string; notes: IdeaNote[] } {
+  const cleanNotes = normalizeIdeaNotes(notes);
+  const ts = updatedAt || new Date().toISOString();
+  const payload = { version: 1, updatedAt: ts, notes: cleanNotes };
+  try {
+    const dir = path.dirname(IDEA_NOTES_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(IDEA_NOTES_FILE, JSON.stringify(payload, null, 2));
+  } catch (e) {
+    console.warn("Could not write shared_memory/idea_notes.json:", e);
+  }
+  return { updatedAt: ts, notes: cleanNotes };
+}
+
+function mergeIdeaNotesIntoArchive(remoteNotes: IdeaNote[], updatedAt?: string): { updatedAt: string; notes: IdeaNote[] } {
+  const archived = readIdeaNotesArchive();
+  const byId = new Map<string, IdeaNote>();
+  for (const n of archived.notes) {
+    byId.set(n.id, n);
+  }
+  let changed = !fs.existsSync(IDEA_NOTES_FILE);
+  for (const n of remoteNotes) {
+    const prev = byId.get(n.id);
+    if (
+      !prev ||
+      prev.title !== n.title ||
+      prev.summary !== n.summary ||
+      prev.context !== n.context ||
+      prev.status !== n.status ||
+      prev.source !== n.source ||
+      prev.createdAt !== n.createdAt
+    ) {
+      byId.set(n.id, n);
+      changed = true;
+    }
+  }
+  const merged = normalizeIdeaNotes(Array.from(byId.values()));
+  if (changed) {
+    return writeIdeaNotesArchive(merged, updatedAt);
+  }
+  return { updatedAt: updatedAt || archived.updatedAt, notes: merged };
+}
+
+function pickCurrentIdeaNote(notes: IdeaNote[]): IdeaNote | null {
+  if (!notes.length) return null;
+  for (let i = notes.length - 1; i >= 0; i--) {
+    if (notes[i].status === "open") return notes[i];
+  }
+  return notes[notes.length - 1];
 }
 
 function decodeFirestoreIdeaNotesDoc(json: any): { updatedAt: string; notes: IdeaNote[] } {
@@ -1766,7 +1836,7 @@ function decodeFirestoreIdeaNotesDoc(json: any): { updatedAt: string; notes: Ide
       });
     }
   }
-  return { updatedAt, notes: normalizeIdeaNotes(decoded) };
+  return { updatedAt, notes: normalizeIdeaNotes(decoded, MAX_IDEA_NOTES) };
 }
 
 async function fetchIdeaNotesFromFirestore(): Promise<{ updatedAt: string; notes: IdeaNote[] }> {
@@ -1790,7 +1860,7 @@ async function saveIdeaNotesToFirestore(notes: IdeaNote[]): Promise<{ updatedAt:
   if (!url) {
     throw new Error("Firestore config is unavailable");
   }
-  const cleanNotes = normalizeIdeaNotes(notes);
+  const cleanNotes = normalizeIdeaNotes(notes, MAX_IDEA_NOTES);
   const updatedAt = new Date().toISOString();
   const payload = {
     fields: {
@@ -1827,10 +1897,33 @@ async function saveIdeaNotesToFirestore(notes: IdeaNote[]): Promise<{ updatedAt:
   return { updatedAt, notes: cleanNotes };
 }
 
+app.get("/api/idea-notes/current", async (_req, res) => {
+  try {
+    const remote = await fetchIdeaNotesFromFirestore();
+    const archived = mergeIdeaNotesIntoArchive(remote.notes, remote.updatedAt);
+    return res.json({
+      success: true,
+      updatedAt: archived.updatedAt || remote.updatedAt,
+      totalArchived: archived.notes.length,
+      note: pickCurrentIdeaNote(archived.notes),
+    });
+  } catch (err: any) {
+    console.error("GET /api/idea-notes/current error:", err);
+    return res.status(502).json({ success: false, error: err?.message || "Failed to read current idea note" });
+  }
+});
+
 app.get("/api/idea-notes", async (_req, res) => {
   try {
-    const data = await fetchIdeaNotesFromFirestore();
-    return res.json({ success: true, ...data });
+    const remote = await fetchIdeaNotesFromFirestore();
+    const archived = mergeIdeaNotesIntoArchive(remote.notes, remote.updatedAt);
+    return res.json({
+      success: true,
+      updatedAt: archived.updatedAt || remote.updatedAt,
+      totalArchived: archived.notes.length,
+      currentNote: pickCurrentIdeaNote(archived.notes),
+      notes: archived.notes,
+    });
   } catch (err: any) {
     console.error("GET /api/idea-notes error:", err);
     return res.status(502).json({ success: false, error: err?.message || "Failed to read idea notes" });
@@ -1859,7 +1952,15 @@ app.post("/api/idea-notes", async (req, res) => {
       source,
     };
     const saved = await saveIdeaNotesToFirestore([...current.notes, note]);
-    return res.status(201).json({ success: true, note, ...saved });
+    const archived = mergeIdeaNotesIntoArchive(saved.notes, saved.updatedAt);
+    return res.status(201).json({
+      success: true,
+      note,
+      updatedAt: saved.updatedAt,
+      totalArchived: archived.notes.length,
+      currentNote: pickCurrentIdeaNote(archived.notes),
+      notes: archived.notes,
+    });
   } catch (err: any) {
     console.error("POST /api/idea-notes error:", err);
     return res.status(502).json({ success: false, error: err?.message || "Failed to save idea note" });
@@ -1873,12 +1974,14 @@ app.patch("/api/idea-notes/:id", async (req, res) => {
       return res.status(400).json({ success: false, error: "Invalid note id" });
     }
     const body = req.body && typeof req.body === "object" ? req.body : {};
-    const current = await fetchIdeaNotesFromFirestore();
-    const idx = current.notes.findIndex((n) => n.id === noteId);
-    if (idx === -1) {
+    const remote = await fetchIdeaNotesFromFirestore();
+    const archivedBefore = mergeIdeaNotesIntoArchive(remote.notes, remote.updatedAt);
+    const existingRemoteIdx = remote.notes.findIndex((n) => n.id === noteId);
+    const existingArchiveIdx = archivedBefore.notes.findIndex((n) => n.id === noteId);
+    if (existingRemoteIdx === -1 && existingArchiveIdx === -1) {
       return res.status(404).json({ success: false, error: "Idea note not found" });
     }
-    const existing = current.notes[idx];
+    const existing = existingRemoteIdx !== -1 ? remote.notes[existingRemoteIdx] : archivedBefore.notes[existingArchiveIdx];
     const hasStatus = typeof body.status === "string" && ALLOWED_IDEA_NOTE_STATUSES.has(body.status.trim().toLowerCase() as IdeaNoteStatus);
     const nextSummary = typeof body.summary === "string" ? cleanNoteText(body.summary, 400, false) : existing.summary;
     const nextTitle = typeof body.title === "string" ? cleanNoteText(body.title, 120, false) : existing.title;
@@ -1891,10 +1994,28 @@ app.patch("/api/idea-notes/:id", async (req, res) => {
       title: nextTitle || existing.title,
       summary: nextSummary || existing.summary,
     };
-    const nextNotes = [...current.notes];
-    nextNotes[idx] = updated;
-    const saved = await saveIdeaNotesToFirestore(nextNotes);
-    return res.json({ success: true, note: updated, ...saved });
+    let updatedAt = new Date().toISOString();
+    if (existingRemoteIdx !== -1) {
+      const nextRemote = [...remote.notes];
+      nextRemote[existingRemoteIdx] = updated;
+      const saved = await saveIdeaNotesToFirestore(nextRemote);
+      updatedAt = saved.updatedAt;
+    }
+    const nextArchive = [...archivedBefore.notes];
+    if (existingArchiveIdx !== -1) {
+      nextArchive[existingArchiveIdx] = updated;
+    } else {
+      nextArchive.push(updated);
+    }
+    const archived = writeIdeaNotesArchive(nextArchive, updatedAt);
+    return res.json({
+      success: true,
+      note: updated,
+      updatedAt,
+      totalArchived: archived.notes.length,
+      currentNote: pickCurrentIdeaNote(archived.notes),
+      notes: archived.notes,
+    });
   } catch (err: any) {
     console.error("PATCH /api/idea-notes/:id error:", err);
     return res.status(502).json({ success: false, error: err?.message || "Failed to update idea note" });
@@ -1907,13 +2028,27 @@ app.delete("/api/idea-notes/:id", async (req, res) => {
     if (!noteId) {
       return res.status(400).json({ success: false, error: "Invalid note id" });
     }
-    const current = await fetchIdeaNotesFromFirestore();
-    const nextNotes = current.notes.filter((n) => n.id !== noteId);
-    if (nextNotes.length === current.notes.length) {
+    const remote = await fetchIdeaNotesFromFirestore();
+    const archivedBefore = mergeIdeaNotesIntoArchive(remote.notes, remote.updatedAt);
+    const nextRemote = remote.notes.filter((n) => n.id !== noteId);
+    const nextArchive = archivedBefore.notes.filter((n) => n.id !== noteId);
+    if (nextRemote.length === remote.notes.length && nextArchive.length === archivedBefore.notes.length) {
       return res.status(404).json({ success: false, error: "Idea note not found" });
     }
-    const saved = await saveIdeaNotesToFirestore(nextNotes);
-    return res.json({ success: true, deletedId: noteId, ...saved });
+    let updatedAt = new Date().toISOString();
+    if (nextRemote.length !== remote.notes.length) {
+      const saved = await saveIdeaNotesToFirestore(nextRemote);
+      updatedAt = saved.updatedAt;
+    }
+    const archived = writeIdeaNotesArchive(nextArchive, updatedAt);
+    return res.json({
+      success: true,
+      deletedId: noteId,
+      updatedAt,
+      totalArchived: archived.notes.length,
+      currentNote: pickCurrentIdeaNote(archived.notes),
+      notes: archived.notes,
+    });
   } catch (err: any) {
     console.error("DELETE /api/idea-notes/:id error:", err);
     return res.status(502).json({ success: false, error: err?.message || "Failed to delete idea note" });
