@@ -3585,7 +3585,31 @@ _COMMON_TYPO_MAP: dict[str, str] = {
     "speling": "spelling",
     "speeling": "spelling",
     "grammer": "grammar",
+    "grammur": "grammar",
     "gramar": "grammar",
+    "happend": "happened",
+    "mispelt": "misspelled",
+    "mispeled": "misspelled",
+    "ment": "meant",
+    "definatly": "definitely",
+    "definately": "definitely",
+    "seperate": "separate",
+    "recieve": "receive",
+    "tomorow": "tomorrow",
+    "untill": "until",
+    "beutiful": "beautiful",
+    "wierd": "weird",
+    "languge": "language",
+    "calender": "calendar",
+    "goverment": "government",
+    "necesary": "necessary",
+    "occured": "occurred",
+    "priviledge": "privilege",
+    "questionaire": "questionnaire",
+    "refered": "referred",
+    "succesful": "successful",
+    "temperary": "temporary",
+    "writen": "written",
     "stuf": "stuff",
     "sucess": "success",
     "suprise": "surprise",
@@ -3692,6 +3716,207 @@ def quick_fix_typos(text: str) -> tuple[str, list[tuple[str, str]]]:
     return "".join(out_parts), fixes
 
 
+_SPELL_ALLOWLIST: set[str] = {
+    # Project & character names
+    "doc", "ada", "tux", "pokerogue", "cua", "cdp", "uia", "win", "firestore",
+    "github", "sqlite", "gemini", "chrome", "edge", "playbook", "adadata",
+    "appdata", "council", "maren", "jase", "valiant", "andromeda", "tuxjr",
+    # Tech acronyms / short forms
+    "ai", "api", "apis", "json", "url", "urls", "tts", "llm", "slm", "os",
+    "pc", "ui", "ux", "vs", "app", "apps", "tab", "tabs", "ws", "http",
+    "https", "html", "css", "js", "ts", "py", "bat", "exe", "zip", "gui",
+    "cli", "sdk", "dom", "utf", "ascii", "regex", "repo", "git", "fps",
+    # Casual slang / contractions Doc actually uses
+    "lol", "lmao", "lmfao", "rofl", "ngl", "tbh", "idk", "imo", "imho",
+    "btw", "irl", "afk", "brb", "gg", "glhf", "pls", "plz", "thx", "ty",
+    "np", "ok", "okay", "yeah", "yep", "yup", "nope", "nah", "ya", "yo",
+    "tho", "gonna", "wanna", "kinda", "sorta", "tryna", "gotta", "lemme",
+    "gimme", "welp", "bruh", "dude", "haha", "hehe", "hahaha", "oof",
+    "wtf", "fr", "rn", "smh", "fyi", "tldr", "yup", "nope", "snif",
+    "fuck", "fucking", "shit", "damn", "crap", "ass", "hell", "hella",
+}
+
+
+class _DesktopSpellChecker:
+    """Real offline English dictionary spellchecker (pyspellchecker) with safe fallback."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._speller = None
+        self._custom_words: set[str] = set()
+        self._custom_loaded = False
+
+    def _custom_path(self) -> str:
+        return os.path.join(get_data_dir(), "custom_dictionary.json")
+
+    def _ensure_custom_loaded(self):
+        if self._custom_loaded:
+            return
+        self._custom_loaded = True
+        try:
+            p = self._custom_path()
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, list):
+                    self._custom_words = {str(w).strip().lower() for w in raw if str(w).strip()}
+        except Exception:
+            self._custom_words = set()
+
+    def _ensure_loaded(self):
+        if self._loaded:
+            return
+        with self._lock:
+            if self._loaded:
+                return
+            self._ensure_custom_loaded()
+            try:
+                from spellchecker import SpellChecker  # type: ignore
+                sp = SpellChecker(language="en")
+                # Preload allowlist + custom words so they are treated as known
+                sp.word_frequency.load_words(_SPELL_ALLOWLIST | self._custom_words)
+                self._speller = sp
+            except Exception:
+                self._speller = None
+            self._loaded = True
+
+    def is_dict_active(self) -> bool:
+        self._ensure_loaded()
+        return self._speller is not None
+
+    def add_word(self, word: str):
+        clean = (word or "").strip().lower()
+        if not clean or not clean.isalpha():
+            return
+        self._ensure_custom_loaded()
+        self._custom_words.add(clean)
+        if self._speller is not None:
+            try:
+                self._speller.word_frequency.load_words([clean])
+            except Exception:
+                pass
+        try:
+            with open(self._custom_path(), "w", encoding="utf-8") as fh:
+                json.dump(sorted(self._custom_words), fh, indent=2)
+        except Exception:
+            pass
+
+    def _should_skip_word(self, word: str) -> bool:
+        if not word or len(word) < 3:
+            return True
+        if not word.isalpha():
+            return True
+        low = word.lower()
+        # Always catch explicit common typos (even capitalized)
+        if low in _COMMON_TYPO_MAP:
+            return False
+        self._ensure_custom_loaded()
+        if low in _SPELL_ALLOWLIST or low in self._custom_words:
+            return True
+        # Skip all-caps acronyms (CDP, UIA, F12, etc.)
+        if word.isupper() and len(word) >= 2:
+            return True
+        return False
+
+    def is_misspelled(self, word: str, *, allow_capitalized_proper: bool = True) -> bool:
+        if self._should_skip_word(word):
+            return False
+        low = word.lower()
+        if low in _COMMON_TYPO_MAP:
+            return True
+        # Skip capitalized proper nouns for dictionary checks (to avoid underlining names/places)
+        if allow_capitalized_proper and word[0].isupper() and not word.isupper():
+            return False
+        self._ensure_loaded()
+        if self._speller is None:
+            return False
+        return bool(self._speller.unknown([low]))
+
+    def _match_case(self, word: str, repl: str) -> str:
+        if not repl:
+            return word
+        if word.isupper() and len(word) > 1 and repl.isalpha():
+            return repl.upper()
+        if word[0].isupper() and repl[0].islower():
+            return repl[0].upper() + repl[1:]
+        return repl
+
+    def suggest(self, word: str, limit: int = 5) -> list[str]:
+        if not word or not word.isalpha():
+            return []
+        low = word.lower()
+        out: list[str] = []
+        seen: set[str] = {low}
+        mapped = _COMMON_TYPO_MAP.get(low)
+        if mapped:
+            mc = self._match_case(word, mapped)
+            if mc.lower() not in seen:
+                out.append(mc)
+                seen.add(mc.lower())
+        self._ensure_loaded()
+        if self._speller is not None:
+            try:
+                cands = self._speller.candidates(low) or set()
+                # Prefer highest word frequency in English
+                ranked = sorted(
+                    cands,
+                    key=lambda w: self._speller.word_frequency[w] if hasattr(self._speller, "word_frequency") else 0,
+                    reverse=True,
+                )
+                best = self._speller.correction(low)
+                if best and best not in ranked:
+                    ranked.insert(0, best)
+                elif best and ranked and ranked[0] != best:
+                    ranked.remove(best)
+                    ranked.insert(0, best)
+                for cand in ranked:
+                    cl = cand.lower()
+                    if cl in seen:
+                        continue
+                    out.append(self._match_case(word, cand))
+                    seen.add(cl)
+                    if len(out) >= limit:
+                        break
+            except Exception:
+                pass
+        return out[:limit]
+
+    def auto_fix(self, word: str) -> str | None:
+        """Return corrected word for live Space/punctuation auto-fix, or None if unsure."""
+        if self._should_skip_word(word):
+            return None
+        low = word.lower()
+        mapped = _COMMON_TYPO_MAP.get(low)
+        if mapped and mapped.lower() != low:
+            return self._match_case(word, mapped)
+        # Do not auto-replace capitalized proper nouns via generic dictionary
+        if word[0].isupper() and not word.isupper():
+            return None
+        self._ensure_loaded()
+        if self._speller is None:
+            return None
+        if not self._speller.unknown([low]):
+            return None
+        # Only auto-replace when dictionary has a real, single-letter-or-transposition-close suggestion
+        try:
+            best = self._speller.correction(low)
+            if not best or best.lower() == low or not best.isalpha():
+                return None
+            # Guard against wild replacements for slang or abbreviations
+            if abs(len(best) - len(low)) > 2:
+                return None
+            freq = self._speller.word_frequency[best] if hasattr(self._speller, "word_frequency") else 0
+            if freq <= 0:
+                return None
+            return self._match_case(word, best)
+        except Exception:
+            return None
+
+
+_SPELL_CHECKER = _DesktopSpellChecker()
+
+
 _SPELL_DELIM_KEYSYMS = {
     "space", "period", "comma", "exclam", "question", "semicolon", "colon", "parenright",
 }
@@ -3723,16 +3948,8 @@ def quick_fix_last_word(text: str, cursor_idx: int) -> tuple[str, int, str, str]
     if not w_match:
         return None
     word = w_match.group(1)
-    repl = _COMMON_TYPO_MAP.get(word.lower())
-    if not repl or repl.lower() == word.lower():
-        return None
-    if word.isupper() and len(word) > 1 and repl.isalpha():
-        final = repl.upper()
-    elif word[0].isupper() and repl[0].islower():
-        final = repl[0].upper() + repl[1:]
-    else:
-        final = repl
-    if final == word:
+    final = _SPELL_CHECKER.auto_fix(word)
+    if not final or final == word:
         return None
     w_start = tok_match.start(1) + w_match.start(1)
     w_end = tok_match.start(1) + w_match.end(1)
@@ -4366,9 +4583,39 @@ class AdaDesktopApp:
         entry_row = ttk.Frame(input_card)
         entry_row.pack(fill=tk.X)
 
-        self.msg_entry = ttk.Entry(entry_row, font=("Segoe UI", 10))
-        self.msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=3)
-        self.msg_entry.bind("<Return>", lambda _e: self.send_chat())
+        self.msg_entry = tk.Text(
+            entry_row,
+            height=2,
+            wrap=tk.WORD,
+            font=("Segoe UI", 10),
+            bg=win_bg,
+            fg=win_fg,
+            insertbackground=win_fg,
+            relief=tk.SOLID,
+            borderwidth=1,
+            highlightthickness=1,
+            highlightbackground="#c7c7cc",
+            highlightcolor="#005fb8",
+            padx=6,
+            pady=4,
+            undo=True,
+        )
+        self.msg_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        self._theme_callbacks.append(
+            lambda p, w=self.msg_entry: w.configure(
+                bg=p["field"],
+                fg=p["fg"],
+                insertbackground=p["fg"],
+                highlightbackground=p["border"],
+                highlightcolor=p["ada_tag"],
+            )
+        )
+        def _on_chat_return(event):
+            if event.state & 0x0001:  # Shift+Enter -> newline
+                return None
+            self.send_chat()
+            return "break"
+        self.msg_entry.bind("<Return>", _on_chat_return)
         self._attach_proofread_to_entry(self.msg_entry, inline=True)
 
         self.send_btn = ttk.Button(
@@ -7242,9 +7489,14 @@ class AdaDesktopApp:
 
     def _set_entry_text(self, entry, new_text: str):
         try:
-            entry.delete(0, tk.END)
-            entry.insert(0, new_text)
-            entry.icursor(tk.END)
+            if isinstance(entry, tk.Text):
+                entry.delete("1.0", tk.END)
+                entry.insert("1.0", new_text)
+                entry.mark_set(tk.INSERT, f"1.0+{len(new_text)}c")
+            else:
+                entry.delete(0, tk.END)
+                entry.insert(0, new_text)
+                entry.icursor(tk.END)
             entry.focus_set()
         except Exception:
             pass
@@ -7449,30 +7701,133 @@ class AdaDesktopApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _attach_proofread_to_entry(self, entry, inline: bool = False):
+        """
+        Zero-button always-on spell check:
+        - Live auto-fix on Space / punctuation (powered by pyspellchecker + _COMMON_TYPO_MAP)
+        - Real red underlines directly underneath misspelled words on tk.Text widgets
+        - Right-click suggestions + 'Add to Dictionary' (saved in AdaData) + Undo Auto-Fix
+        - Ctrl+Z undoes the last auto-fix
+        """
+        is_text = isinstance(entry, tk.Text)
         last_fix: dict[str, str] = {}
+        scan_job: dict[str, str | None] = {"id": None}
+
+        if is_text:
+            try:
+                entry.tag_configure("misspelled", underline=True, underlinefg="#ef4444")
+            except Exception:
+                try:
+                    entry.tag_configure("misspelled", underline=True, foreground="#ef4444")
+                except Exception:
+                    pass
+
+        def _get_text_and_cursor() -> tuple[str, int]:
+            if is_text:
+                full = entry.get("1.0", "end-1c")
+                cur_str = entry.count("1.0", tk.INSERT, "chars")
+                cur = int(cur_str[0]) if cur_str else len(full)
+                return full, cur
+            return entry.get(), int(entry.index(tk.INSERT))
+
+        def _set_text_and_cursor(new_text: str, new_cursor: int):
+            if is_text:
+                entry.delete("1.0", tk.END)
+                entry.insert("1.0", new_text)
+                entry.mark_set(tk.INSERT, f"1.0+{max(0, min(len(new_text), new_cursor))}c")
+            else:
+                entry.delete(0, tk.END)
+                entry.insert(0, new_text)
+                entry.icursor(max(0, min(len(new_text), new_cursor)))
+
+        def _scan_underlines():
+            scan_job["id"] = None
+            if not is_text:
+                return
+            try:
+                if not entry.winfo_exists():
+                    return
+                entry.tag_remove("misspelled", "1.0", tk.END)
+                full = entry.get("1.0", "end-1c")
+                if not full.strip():
+                    return
+                # Skip backtick code spans
+                in_code = False
+                pos = 0
+                for seg in re.split(r"(`)", full):
+                    if seg == "`":
+                        in_code = not in_code
+                        pos += 1
+                        continue
+                    if not in_code:
+                        for m in re.finditer(r"(?<![A-Za-z0-9/@_:\\])[A-Za-z]{3,}(?![A-Za-z0-9/@_:\\])", seg):
+                            w = m.group(0)
+                            # Allow capitalized first word of text/sentence to be spell-checked too
+                            start_abs = pos + m.start()
+                            prev_non_ws = full[:start_abs].rstrip()
+                            is_sentence_start = (not prev_non_ws) or prev_non_ws[-1] in ".!?\n"
+                            if _SPELL_CHECKER.is_misspelled(w, allow_capitalized_proper=not is_sentence_start):
+                                entry.tag_add("misspelled", f"1.0+{start_abs}c", f"1.0+{start_abs + len(w)}c")
+                    pos += len(seg)
+            except Exception:
+                pass
+
+        def _schedule_scan(delay_ms: int = 90):
+            if not is_text:
+                return
+            try:
+                if scan_job["id"] is not None:
+                    entry.after_cancel(scan_job["id"])
+                scan_job["id"] = entry.after(delay_ms, _scan_underlines)
+            except Exception:
+                pass
+
+        def _find_word_at_offset(text: str, offset: int) -> tuple[int, int, str] | None:
+            if not text:
+                return None
+            idx = max(0, min(len(text) - 1, offset))
+            if not text[idx].isalpha() and idx > 0 and text[idx - 1].isalpha():
+                idx -= 1
+            if not text[idx].isalpha():
+                return None
+            s = idx
+            while s > 0 and text[s - 1].isalpha():
+                s -= 1
+            e = idx + 1
+            while e < len(text) and text[e].isalpha():
+                e += 1
+            return s, e, text[s:e]
+
+        def _replace_span(s: int, e: int, repl: str):
+            try:
+                full, _ = _get_text_and_cursor()
+                self._proofread_undo[id(entry)] = full
+                old_w = full[s:e]
+                last_fix["old"] = old_w
+                last_fix["new"] = repl
+                updated = full[:s] + repl + full[e:]
+                _set_text_and_cursor(updated, s + len(repl))
+                _schedule_scan(20)
+            except Exception:
+                pass
 
         def _on_key_release(event):
             ks = getattr(event, "keysym", "") or ""
-            if ks not in _SPELL_DELIM_KEYSYMS:
-                return
-            try:
-                text = entry.get()
-                cursor = entry.index(tk.INSERT)
-            except Exception:
-                return
-            fixed = quick_fix_last_word(text, cursor)
-            if not fixed:
-                return
-            new_text, new_cursor, old_w, new_w = fixed
-            self._proofread_undo[id(entry)] = text
-            last_fix["old"] = old_w
-            last_fix["new"] = new_w
-            try:
-                entry.delete(0, tk.END)
-                entry.insert(0, new_text)
-                entry.icursor(new_cursor)
-            except Exception:
-                pass
+            if ks in _SPELL_DELIM_KEYSYMS:
+                try:
+                    text, cursor = _get_text_and_cursor()
+                except Exception:
+                    return
+                fixed = quick_fix_last_word(text, cursor)
+                if fixed:
+                    new_text, new_cursor, old_w, new_w = fixed
+                    self._proofread_undo[id(entry)] = text
+                    last_fix["old"] = old_w
+                    last_fix["new"] = new_w
+                    try:
+                        _set_text_and_cursor(new_text, new_cursor)
+                    except Exception:
+                        pass
+            _schedule_scan(90)
 
         def _undo_entry(_ev=None):
             prev = self._proofread_undo.pop(id(entry), None)
@@ -7480,14 +7835,49 @@ class AdaDesktopApp:
                 return None
             last_fix.clear()
             self._set_entry_text(entry, prev)
+            _schedule_scan(20)
             return "break"
 
         def _show_menu(event):
             menu = tk.Menu(entry, tearoff=0)
+            # Detect clicked word for spelling suggestions
+            try:
+                full, cur = _get_text_and_cursor()
+                if is_text:
+                    click_idx = entry.index(f"@{event.x},{event.y}")
+                    cc = entry.count("1.0", click_idx, "chars")
+                    click_off = int(cc[0]) if cc else cur
+                else:
+                    click_off = int(entry.index(f"@{event.x}"))
+                hit = _find_word_at_offset(full, click_off)
+            except Exception:
+                hit = None
+
+            if hit is not None:
+                s, e, clicked_word = hit
+                if _SPELL_CHECKER.is_misspelled(clicked_word, allow_capitalized_proper=False):
+                    sugs = _SPELL_CHECKER.suggest(clicked_word, limit=5)
+                    if sugs:
+                        for sug in sugs:
+                            menu.add_command(
+                                label=f"Fix → {sug}",
+                                command=lambda s=s, e=e, r=sug: _replace_span(s, e, r),
+                            )
+                    else:
+                        menu.add_command(label="(No spelling suggestions)", state=tk.DISABLED)
+                    menu.add_command(
+                        label=f'Add "{clicked_word}" to Dictionary',
+                        command=lambda w=clicked_word: (_SPELL_CHECKER.add_word(w), _schedule_scan(10)),
+                    )
+                    menu.add_separator()
+
             menu.add_command(label="Cut", command=lambda: entry.event_generate("<<Cut>>"))
             menu.add_command(label="Copy", command=lambda: entry.event_generate("<<Copy>>"))
             menu.add_command(label="Paste", command=lambda: entry.event_generate("<<Paste>>"))
-            menu.add_command(label="Select All", command=lambda: entry.selection_range(0, tk.END))
+            if is_text:
+                menu.add_command(label="Select All", command=lambda: entry.tag_add(tk.SEL, "1.0", "end-1c"))
+            else:
+                menu.add_command(label="Select All", command=lambda: entry.selection_range(0, tk.END))
             if id(entry) in self._proofread_undo:
                 menu.add_separator()
                 label = (
@@ -7505,6 +7895,8 @@ class AdaDesktopApp:
         entry.bind("<Control-z>", _undo_entry, add="+")
         entry.bind("<Control-Z>", _undo_entry, add="+")
         entry.bind("<Button-3>", _show_menu, add="+")
+        # Warm up dictionary silently in background so first keypress is instant
+        threading.Thread(target=_SPELL_CHECKER._ensure_loaded, daemon=True).start()
 
     def _generate_with_fallback(
         self,
@@ -7598,7 +7990,10 @@ class AdaDesktopApp:
     def send_chat(self):
         if self._sending:
             return
-        msg = self.msg_entry.get().strip()
+        if isinstance(self.msg_entry, tk.Text):
+            msg = self.msg_entry.get("1.0", "end-1c").strip()
+        else:
+            msg = self.msg_entry.get().strip()
         if not msg:
             return
         slm_cfg = load_slm_settings()
@@ -7608,7 +8003,10 @@ class AdaDesktopApp:
             return
 
         self._sending = True
-        self.msg_entry.delete(0, tk.END)
+        if isinstance(self.msg_entry, tk.Text):
+            self.msg_entry.delete("1.0", tk.END)
+        else:
+            self.msg_entry.delete(0, tk.END)
         self._append_chat("Doc", msg)
         self.send_btn.configure(state=tk.DISABLED)
         include_screen = self.see_screen_var.get()

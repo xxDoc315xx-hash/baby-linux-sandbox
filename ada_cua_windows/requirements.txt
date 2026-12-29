@@ -4,3 +4,4 @@ pillow>=10.0.0
 pydirectinput>=1.0.4
 requests>=2.31.0
 keyboard>=0.13.5
+pyspellchecker>=0.8.1

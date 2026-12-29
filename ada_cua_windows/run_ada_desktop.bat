@@ -37,7 +37,7 @@ echo Using %PY_CMD%:
 %PY_CMD% --version
 echo.
 
-%PY_CMD% -c "import mss, requests, PIL, pydirectinput, keyboard, pyttsx3, google.genai" >nul 2>nul
+%PY_CMD% -c "import mss, requests, PIL, pydirectinput, keyboard, pyttsx3, google.genai, spellchecker" >nul 2>nul
 if errorlevel 1 (
   echo Installing required packages...
   %PY_CMD% -m pip install --upgrade -r requirements.txt
