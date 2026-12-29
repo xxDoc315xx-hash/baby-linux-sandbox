@@ -53,9 +53,9 @@
     },
     {
       "id": "hybrid_system_hooks",
-      "name": "Hybrid System Layer (Win32 + UIA + Chrome/Edge CDP)",
+      "name": "Hybrid System Layer (Win32 + UIA + Pure-CDP Chat Play)",
       "status": "active",
-      "summary": "Zero-dependency ada_system_hooks.py gives Desktop Ada direct OS and browser control without hijacking the mouse: Win32 windows/focus/clipboard/safe app launch, read-only Windows UIA control scanner + InvokePattern clicker, and localhost-only (127.0.0.1:9222) Chrome/Edge CDP background tab control, falling back seamlessly to Visual CUA v2 for game canvases."
+      "summary": "Zero-dependency ada_system_hooks.py gives Desktop Ada direct OS and browser control without hijacking the mouse: Win32 windows/focus/clipboard/safe app launch, read-only Windows UIA control scanner + InvokePattern clicker, and localhost-only (127.0.0.1:9222) Chrome/Edge CDP with direct Page.captureScreenshot (canvas fallback) and chat-triggered pure-CDP play ('play pokerogue' / 'stop playing' / F12), falling back to Visual CUA v2 for native non-browser games."
     }
   ],
   "latestChanges": [

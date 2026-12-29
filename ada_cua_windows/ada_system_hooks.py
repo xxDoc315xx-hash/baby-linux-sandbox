@@ -722,6 +722,50 @@ def cdp_type_text(tab: dict[str, Any], text: str, submit: bool = False) -> bool:
     return True
 
 
+def cdp_capture_jpeg(tab: dict[str, Any], quality: int = 68, timeout_s: float = 6.5) -> tuple[bytes, int, int]:
+    """
+    Capture the browser tab directly from Chrome/Edge's renderer over CDP (no OS window crop,
+    works even if another window covers Chrome). Falls back to largest <canvas>.toDataURL if needed.
+    Returns (jpeg_bytes, viewport_w, viewport_h).
+    """
+    safe_q = max(30, min(90, int(quality)))
+    vw, vh = 1280, 720
+    try:
+        dims = cdp_eval_js(tab, "({w: window.innerWidth || 1280, h: window.innerHeight || 720})", timeout_s=3.0)
+        if isinstance(dims, dict):
+            vw = max(1, int(dims.get("w") or 1280))
+            vh = max(1, int(dims.get("h") or 720))
+    except Exception:
+        pass
+
+    try:
+        res = cdp_call(
+            tab["ws_url"],
+            "Page.captureScreenshot",
+            {"format": "jpeg", "quality": safe_q, "fromSurface": True},
+            timeout_s=timeout_s,
+        )
+        b64 = res.get("data") if isinstance(res, dict) else None
+        if isinstance(b64, str) and b64:
+            return base64.b64decode(b64), vw, vh
+    except Exception:
+        pass
+
+    # Fallback: capture largest HTML5 canvas directly (great for PokéRogue even when backgrounded)
+    expr = f"""(() => {{
+      const canvases = Array.from(document.querySelectorAll('canvas'));
+      if (!canvases.length) return '';
+      canvases.sort((a, b) => (b.width * b.height) - (a.width * a.height));
+      const c = canvases[0];
+      try {{ return c.toDataURL('image/jpeg', {safe_q / 100.0:.2f}); }} catch {{ return ''; }}
+    }})()"""
+    data_url = cdp_eval_js(tab, expr, timeout_s=timeout_s)
+    if isinstance(data_url, str) and data_url.startswith("data:image/jpeg;base64,"):
+        raw_b64 = data_url.split(",", 1)[1]
+        return base64.b64decode(raw_b64), vw, vh
+    raise RuntimeError("CDP screenshot returned empty image (tab may be minimized or blocked).")
+
+
 # ---------------------------------------------------------------------------
 # 4. Live Status Summary (for honest Desktop Ada awareness)
 # ---------------------------------------------------------------------------

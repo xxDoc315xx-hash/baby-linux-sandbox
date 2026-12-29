@@ -3806,6 +3806,8 @@ class AdaDesktopApp:
 
         self.cua_running = False
         self.cua_stop_event = threading.Event()
+        self._cdp_play_running = False
+        self._cdp_play_stop_event = threading.Event()
         self._proofread_undo: dict[int, str] = {}
         self._proofread_busy = False
         self._proofread_pending: dict | None = None
@@ -7643,6 +7645,57 @@ class AdaDesktopApp:
             last_ada_low = ""
         prev_was_cdp = any(k in last_ada_low for k in ("cdp", "tabs", "tab", "debug port", "browser hook", "active tabs", "real cdp"))
 
+        # Stop pure-CDP play mode directly from chat
+        if self._cdp_play_running and low in (
+            "stop", "stop playing", "stop game", "stop pokerogue", "stop pokérogue",
+            "stop pokemon", "stop cdp", "stop cdp play", "quit game", "halt",
+        ):
+            self._cdp_play_stop_event.set()
+            return "[REAL HOOK OUTPUT — CDP]\nStopping background CDP play right now!", False
+
+        # Start pure-CDP background play directly from chat (no Start CUA button, no mouse hijack!)
+        m_play = re.match(
+            r"^(?:play|start playing|run|take over)\s+(pok[eé]rogue|pok[eé]mon|chess|the game|browser game|this tab|cdp game)(?:\s+(.*))?$",
+            clean,
+            flags=re.IGNORECASE,
+        )
+        if m_play:
+            game_lbl = m_play.group(1).strip()
+            extra_goal = (m_play.group(2) or "").strip()
+            tabs = sys_hooks.cdp_list_tabs()
+            if not tabs:
+                return (
+                    "[REAL HOOK OUTPUT — CDP]\n"
+                    "CDP isn't reachable on 127.0.0.1:9222 right now, so I can't run pure-CDP play yet.\n"
+                    "Make sure Chrome/Edge is open with --remote-debugging-port=9222 --user-data-dir=<separate_folder>."
+                ), False
+            g_low = game_lbl.lower()
+            query = (
+                "pokerogue" if ("rogue" in g_low or "pok" in g_low)
+                else ("chess" if "chess" in g_low else "")
+            )
+            tab = sys_hooks.cdp_pick_tab(query)
+            if not tab:
+                return "[REAL HOOK OUTPUT — CDP]\nNo matching browser tab found to play.", False
+            if query == "pokerogue" and "pokerogue" not in (tab.get("title", "") + tab.get("url", "")).lower():
+                tab_list = "\n".join(f"- {t['title']} ({t['url']})" for t in tabs[:10])
+                return (
+                    f"[REAL HOOK OUTPUT — CDP]\nI didn't find a PokéRogue tab open yet. Tabs I actually see:\n{tab_list}"
+                ), False
+            profile_key = "pokemon" if ("rogue" in g_low or "pok" in g_low) else ("chess" if "chess" in g_low else "generic")
+            goal = extra_goal or (
+                "Play PokéRogue cleanly using cdp_key (z/x/enter/up/down/left/right). "
+                "Start or continue the run, battle smartly, catch/pick helpful items, and keep progressing!"
+                if profile_key == "pokemon"
+                else f"Play '{tab.get('title') or game_lbl}' cleanly using background CDP actions."
+            )
+            self._start_pure_cdp_play(tab, profile_key, goal)
+            return (
+                f"[REAL HOOK OUTPUT — CDP]\n"
+                f"Started pure-CDP background play on **{tab.get('title') or '(untitled)'}** ({tab.get('url')})!\n"
+                "Your mouse and keyboard stay completely free. Say **`stop playing`** or press **`F12`** anytime to stop."
+            ), False
+
         # Focus/switch window
         m_focus = re.match(r"^(?:focus|switch to|bring up)\s+(.+)$", clean, flags=re.IGNORECASE)
         if m_focus:
@@ -7892,7 +7945,7 @@ class AdaDesktopApp:
                 "- Hybrid System Layer (ada_system_hooks.py): REAL native Windows + browser control without hijacking Doc's mouse!\n"
                 "  * Win32: list open windows, focus/switch windows, read clipboard, launch safe allowlisted apps (chrome, edge, notepad, calculator, explorer, paint, terminal, vscode, discord, steam, settings) or http(s) URLs.\n"
                 "  * Windows UI Automation (UIA): read real named buttons/tabs/inputs in native Windows apps and invoke controls directly via InvokePattern (no mouse move when supported).\n"
-                "  * Chrome/Edge CDP (localhost 127.0.0.1:9222, zero extra pip installs): list open tabs, read page text & buttons, click elements, type text, and send keys straight into a tab in the background when Chrome/Edge is launched with --remote-debugging-port=9222 --user-data-dir=<folder>.\n"
+                "  * Chrome/Edge CDP (localhost 127.0.0.1:9222, zero extra pip installs): list open tabs, read page text & buttons, click elements, type text, send keys, and capture screenshots (`Page.captureScreenshot` + canvas fallback) straight inside a tab in the background when Chrome/Edge is launched with --remote-debugging-port=9222 --user-data-dir=<folder>. Doc can literally type 'play pokerogue' in chat (and 'stop playing' or F12 to stop) for pure-CDP background play with ZERO Start CUA button and ZERO mouse hijack!\n"
                 "  * Direct chat commands work right now: 'what windows are open', 'focus <name>', 'open <app>', 'read clipboard', 'what tabs are open', 'read my browser tab', 'read buttons', 'system status'.\n"
                 + live_sys_status
                 + "- Web search ('find'): Live in your main chat when Doc starts a message with 'find' (Gemini Google Search + DuckDuckGo + top-2 page read, clickable Sources links, cached locally in SQLite).\n"
@@ -8328,6 +8381,7 @@ class AdaDesktopApp:
     def shutdown(self):
         try:
             self.cua_stop_event.set()
+            self._cdp_play_stop_event.set()
             self.watch_stop_event.set()
         except Exception:
             pass
@@ -8514,7 +8568,223 @@ class AdaDesktopApp:
             self.ui_queue.put(("watch_state", False))
             self.ui_queue.put(("status", "Ready"))
 
+    def _start_pure_cdp_play(self, tab: dict, profile: str, goal: str):
+        if self._cdp_play_running:
+            self._cdp_play_stop_event.set()
+            time.sleep(0.15)
+        if self.cua_running:
+            self.cua_stop_event.set()
+        self._cdp_play_stop_event.clear()
+        self._cdp_play_running = True
+        threading.Thread(
+            target=self._cdp_play_worker,
+            args=(tab, profile, goal),
+            daemon=True,
+        ).start()
+
+    def _cdp_play_worker(self, tab: dict, profile: str, goal: str):
+        step_num = 0
+        cua_hist: list[dict] = []
+        prev_stall_jpg: bytes | None = None
+        prev_stall_summary = ""
+        consecutive_errors = 0
+        try:
+            if not self.client:
+                self.ui_queue.put(("sys", "Pure-CDP play needs your Gemini API key set first (click 'API Key')."))
+                return
+            hint = GAME_PROFILES.get(profile, GAME_PROFILES["generic"])
+            self.ui_queue.put(("status", f"Pure-CDP Play active on '{tab.get('title', '')[:30]}' (F12 or 'stop playing')"))
+
+            while not self._cdp_play_stop_event.is_set():
+                if keyboard and keyboard.is_pressed("f12"):
+                    self.ui_queue.put(("sys", "F12 pressed — Pure-CDP play stopped safely!"))
+                    break
+
+                step_num += 1
+                self.ui_queue.put(("status", f"Pure-CDP Step {step_num} ({profile}) · F12 / 'stop playing'"))
+
+                # Refresh tab WS if needed
+                try:
+                    jpg_bytes, vw, vh = sys_hooks.cdp_capture_jpeg(tab, quality=68)
+                except Exception as cap_err:
+                    # Try re-picking tab once in case it navigated
+                    fresh = sys_hooks.cdp_pick_tab("pokerogue" if profile == "pokemon" else ("chess" if profile == "chess" else ""))
+                    if fresh:
+                        tab = fresh
+                        try:
+                            jpg_bytes, vw, vh = sys_hooks.cdp_capture_jpeg(tab, quality=68)
+                        except Exception as cap_err2:
+                            self.ui_queue.put(("sys", f"Pure-CDP screenshot error: {cap_err2}"))
+                            break
+                    else:
+                        self.ui_queue.put(("sys", f"Pure-CDP tab closed or unreachable: {cap_err}"))
+                        break
+
+                snap_txt = ""
+                try:
+                    snap = sys_hooks.cdp_read_page_snapshot(tab, max_chars=500)
+                    btns = ", ".join((snap.get("buttons") or [])[:10])
+                    if btns or snap.get("text"):
+                        snap_txt = f"\nDOM Buttons: {btns or '(none)'} | Text: {(snap.get('text') or '')[:300]}"
+                except Exception:
+                    pass
+
+                hist_txt = ""
+                if cua_hist:
+                    hist_txt = "\nRecent steps:\n" + "\n".join(
+                        f"{i+1}. {h.get('summary', '')} -> {h.get('observation', '')}" for i, h in enumerate(cua_hist[-8:])
+                    )
+                playbook_tips = load_playbook(profile)
+                playbook_block = (
+                    f"\nSaved Playbook Tips:\n" + "\n".join(f"- {tip}" for tip in playbook_tips)
+                    if playbook_tips else ""
+                )
+                learned_block = format_cua_learning_prompt(profile)
+
+                sys_prompt = (
+                    "You are Desktop Ada playing a browser game STRICTLY OVER CDP (background tab control — ZERO mouse hijack!).\n"
+                    f"Tab: {tab.get('title', '')} | Viewport: {vw}x{vh}{snap_txt}\n"
+                    "Available actions: cdp_key (with key: z, x, enter, space, up, down, left, right, escape, 1-4), "
+                    "cdp_click_text (with targetText), cdp_click (with integer x,y in 0..1000), cdp_type (with text, submit), wait, done.\n"
+                    "For obvious PokéRogue menu sequences (like down, down, z), optionally return 'steps': "
+                    "[{action:'cdp_key', key:'down'}, ...] (max 4 quick steps) in ONE turn!\n"
+                    f"{hint}{playbook_block}{learned_block}\n"
+                    "Return ONE single JSON object with keys: observation, thought, action, x, y, key, text, targetText, submit, durationMs, steps, adaSay, learnedRule."
+                )
+
+                prompt_parts = []
+                if prev_stall_jpg is not None:
+                    prompt_parts.append(types.Part.from_bytes(data=prev_stall_jpg, mime_type="image/jpeg"))
+                    prompt_parts.append(f"[PREVIOUS FRAME before stalled move ({prev_stall_summary}) — try a different key/button!]")
+                prompt_parts.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
+                prompt_parts.append(f"Goal: {goal}{hist_txt}\nPick the best next CDP action (or up to 4 quick 'steps') as JSON.")
+
+                try:
+                    raw = self._generate_with_fallback(
+                        prompt_parts,
+                        sys_prompt,
+                        json_mode=True,
+                        prefer_chat_pool=True,
+                    )
+                    consecutive_errors = 0
+                except Exception as ai_err:
+                    consecutive_errors += 1
+                    if consecutive_errors >= 4:
+                        self.ui_queue.put(("sys", f"Pure-CDP stopped after repeated API errors: {ai_err}"))
+                        break
+                    self.ui_queue.put(("sys", f"Pure-CDP pause ({consecutive_errors}/4): {str(ai_err)[:90]}"))
+                    for _ in range(25):
+                        if self._cdp_play_stop_event.is_set() or (keyboard and keyboard.is_pressed("f12")):
+                            return
+                        time.sleep(0.2)
+                    continue
+
+                try:
+                    step = self._parse_cua_step(raw)
+                except Exception:
+                    continue
+
+                action = str(step.get("action") or "wait").lower().strip()
+                ada_say = str(step.get("adaSay") or "").strip()
+                learned_rule = str(step.get("learnedRule") or "").strip()
+                if learned_rule and append_playbook_rule(profile, learned_rule, auto_discovered=True):
+                    self.ui_queue.put(("sys", f"Playbook learned: {learned_rule[:120]}"))
+
+                if action == "done":
+                    if ada_say:
+                        self.ui_queue.put(("chat", ("Ada", f"[CDP done] {ada_say}", [])))
+                    self.ui_queue.put(("sys", "Pure-CDP finished goal!"))
+                    break
+
+                raw_steps = step.get("steps")
+                chained = []
+                if isinstance(raw_steps, list) and raw_steps:
+                    for sub in raw_steps[:4]:
+                        if isinstance(sub, dict) and str(sub.get("action") or "").lower().strip() not in ("", "done", "ask_help", "pause"):
+                            chained.append(sub)
+                if not chained:
+                    chained = [step]
+
+                executed = True
+                labels: list[str] = []
+                for s_idx, sub in enumerate(chained):
+                    if self._cdp_play_stop_event.is_set() or (keyboard and keyboard.is_pressed("f12")):
+                        self._cdp_play_stop_event.set()
+                        break
+                    sa = str(sub.get("action") or "wait").lower().strip()
+                    # Normalize generic press_key/click aliases to CDP equivalents
+                    if sa == "press_key":
+                        sa = "cdp_key"
+                    elif sa == "click":
+                        sa = "cdp_click"
+                    elif sa == "type":
+                        sa = "cdp_type"
+                    ok_s = True
+                    try:
+                        if sa == "cdp_key":
+                            ok_s = sys_hooks.cdp_send_key(tab, sub.get("key") or "", hold_ms=int(sub.get("durationMs") or 50))
+                        elif sa == "cdp_click_text":
+                            ok_s = sys_hooks.cdp_click_text(tab, sub.get("targetText") or sub.get("text") or "")
+                        elif sa == "cdp_click":
+                            ok_s = sys_hooks.cdp_click_viewport(tab, float(sub.get("x")), float(sub.get("y")))
+                        elif sa == "cdp_type":
+                            ok_s = sys_hooks.cdp_type_text(tab, sub.get("text") or "", submit=bool(sub.get("submit")))
+                        elif sa == "wait":
+                            time.sleep(min(2.0, max(0.3, float(sub.get("durationMs") or 800) / 1000.0)))
+                    except Exception:
+                        ok_s = False
+                    lbl = sub.get("targetText") or sub.get("key") or (f"({sub.get('x')},{sub.get('y')})" if sub.get("x") is not None else "") or ""
+                    labels.append(f"{sa} {lbl}".strip())
+                    if not ok_s:
+                        executed = False
+                        break
+                    if s_idx < len(chained) - 1:
+                        time.sleep(0.14)
+
+                if self._cdp_play_stop_event.is_set():
+                    self.ui_queue.put(("sys", "Pure-CDP stopped safely!"))
+                    break
+
+                change_pct = 0.0
+                has_real = any(str(s.get("action") or "").lower().strip() not in ("wait", "done") for s in chained)
+                if executed and has_real:
+                    try:
+                        time.sleep(0.38)
+                        after_jpg, _, _ = sys_hooks.cdp_capture_jpeg(tab, quality=45)
+                        change_pct = _frame_change_score(jpg_bytes, after_jpg)
+                    except Exception:
+                        change_pct = 0.0
+                last_sub = chained[-1]
+                reward = record_cua_outcome(profile, last_sub, executed, change_pct)
+                summary_str = " -> ".join(labels) if labels else action
+                if has_real and (not executed or change_pct < 0.5):
+                    prev_stall_jpg = jpg_bytes
+                    prev_stall_summary = summary_str[:80]
+                else:
+                    prev_stall_jpg = None
+                    prev_stall_summary = ""
+                if ada_say:
+                    self.ui_queue.put(("chat", ("Ada", f"[CDP · {summary_str} · {change_pct:.1f}%] {ada_say}", [])))
+                cua_hist.append({
+                    "action": action,
+                    "summary": f"{'OK' if executed else 'FAIL'} {summary_str} ({change_pct:.1f}% chg, r={reward if reward is not None else 0:+.2f})",
+                    "observation": str(step.get("observation") or "")[:90],
+                })
+                pause_s = 1.6 if self.overnight_var.get() else 0.55
+                for _ in range(max(1, int(round(pause_s / 0.1)))):
+                    if self._cdp_play_stop_event.is_set() or (keyboard and keyboard.is_pressed("f12")):
+                        self._cdp_play_stop_event.set()
+                        break
+                    time.sleep(0.1)
+        except Exception as fatal_err:
+            self.ui_queue.put(("sys", f"Pure-CDP stopped: {fatal_err}"))
+        finally:
+            self._cdp_play_running = False
+            self.ui_queue.put(("status", "Ready"))
+
     def toggle_cua(self):
+        if self._cdp_play_running:
+            self._cdp_play_stop_event.set()
         if self.cua_running:
             self.cua_stop_event.set()
             self._append_system("Stopping CUA...")
@@ -8702,6 +8972,12 @@ class AdaDesktopApp:
                         try:
                             active_cdp_tab = sys_hooks.cdp_pick_tab(cdp_query)
                             if active_cdp_tab:
+                                # Upgrade capture to crisp background CDP screenshot when available
+                                try:
+                                    cdp_jpg, cdp_w, cdp_h = sys_hooks.cdp_capture_jpeg(active_cdp_tab, quality=68 if hi_detail_capture else 58)
+                                    jpg_bytes, sw, sh = cdp_jpg, cdp_w, cdp_h
+                                except Exception:
+                                    pass
                                 snap = sys_hooks.cdp_read_page_snapshot(active_cdp_tab, max_chars=900)
                                 btn_str = ", ".join((snap.get("buttons") or [])[:12])
                                 hybrid_context = (
