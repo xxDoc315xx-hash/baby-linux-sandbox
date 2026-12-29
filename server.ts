@@ -278,6 +278,7 @@ interface AdaCouncilData {
   updatedAt: string;
   pendingRoundId: string;
   desktopHeartbeatAt: string;
+  relayActive?: boolean;
   messages: AdaCouncilMessage[];
 }
 
@@ -400,13 +401,14 @@ function readAdaCouncil(): AdaCouncilData {
         updatedAt: typeof parsed?.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
         pendingRoundId: typeof parsed?.pendingRoundId === "string" ? parsed.pendingRoundId : "",
         desktopHeartbeatAt: typeof parsed?.desktopHeartbeatAt === "string" ? parsed.desktopHeartbeatAt : "",
+        relayActive: Boolean(parsed?.relayActive),
         messages: normalizeCouncilMessages(parsed?.messages),
       };
     }
   } catch (e) {
     console.warn("Could not read shared_memory/ada_council.json:", e);
   }
-  return { ...DEFAULT_ADA_COUNCIL, messages: [...DEFAULT_ADA_COUNCIL.messages] };
+  return { ...DEFAULT_ADA_COUNCIL, relayActive: false, messages: [...DEFAULT_ADA_COUNCIL.messages] };
 }
 
 function writeAdaCouncil(data: AdaCouncilData): AdaCouncilData {
@@ -415,6 +417,7 @@ function writeAdaCouncil(data: AdaCouncilData): AdaCouncilData {
     updatedAt: new Date().toISOString(),
     pendingRoundId: String(data.pendingRoundId || ""),
     desktopHeartbeatAt: String(data.desktopHeartbeatAt || ""),
+    relayActive: typeof data.relayActive === "boolean" ? data.relayActive : relaySession.active,
     messages: normalizeCouncilMessages(data.messages),
   };
   try {
@@ -464,18 +467,25 @@ async function syncCouncilWithFirestoreRest(pushLocal = false, replaceMessages =
       const fsHeartbeat = fields.desktopHeartbeatAt?.stringValue || "";
       const fsRound = fields.pendingRoundId?.stringValue || "";
       const fsUpdated = fields.updatedAt?.stringValue || "";
+      const fsRelayActive = typeof fields.relayActive?.booleanValue === "boolean"
+        ? fields.relayActive.booleanValue
+        : undefined;
 
       const combinedMsgs = replaceMessages ? local.messages : normalizeCouncilMessages([...fsMsgs, ...local.messages]);
       const latestHeartbeat = fsHeartbeat > local.desktopHeartbeatAt ? fsHeartbeat : local.desktopHeartbeatAt;
       const chosenRound = pushLocal
         ? local.pendingRoundId
         : (fsUpdated > local.updatedAt && fsRound ? fsRound : (local.pendingRoundId || fsRound));
+      const chosenRelayActive = pushLocal
+        ? Boolean(local.relayActive)
+        : (fsRelayActive !== undefined ? fsRelayActive : Boolean(local.relayActive));
 
       merged = writeAdaCouncil({
         version: 1,
         updatedAt: new Date().toISOString(),
         pendingRoundId: chosenRound,
         desktopHeartbeatAt: latestHeartbeat,
+        relayActive: chosenRelayActive,
         messages: combinedMsgs,
       });
     }
@@ -1354,6 +1364,19 @@ function maybeTriggerRelayFromLatest(council: AdaCouncilData) {
 function startRelayWatcher() {
   if (relayWatcherStarted) return;
   relayWatcherStarted = true;
+  // Restore last persisted Open Room state once on boot (no extra polling when OFF)
+  void (async () => {
+    try {
+      const council = await syncCouncilWithFirestoreRest(false);
+      if (council.relayActive) {
+        relaySession.active = true;
+        relaySession.lastStatus = "Open room ON (restored) — auto-pinging both Adas on topic.";
+        maybeTriggerRelayFromLatest(council);
+      }
+    } catch {
+      // Non-fatal boot restore
+    }
+  })();
   setInterval(async () => {
     if (!relaySession.active || relaySession.busy) return;
     try {
@@ -1415,18 +1438,20 @@ app.post("/api/ada-council/stop", async (_req, res) => {
     writeAdaCouncil({
       ...current,
       pendingRoundId: "",
+      relayActive: false,
     });
     const url = getFirestoreSanctuaryDocUrl("ada-council");
     if (url) {
       try {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 2500);
-        await fetch(`${url}?updateMask.fieldPaths=pendingRoundId&updateMask.fieldPaths=updatedAt`, {
+        await fetch(`${url}?updateMask.fieldPaths=pendingRoundId&updateMask.fieldPaths=relayActive&updateMask.fieldPaths=updatedAt`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             fields: {
               pendingRoundId: { stringValue: "" },
+              relayActive: { booleanValue: false },
               updatedAt: { stringValue: new Date().toISOString() },
             },
           }),
@@ -1465,18 +1490,19 @@ app.post("/api/ada-council/session", async (req, res) => {
       relayGeneration += 1;
       relaySession.busy = false;
       relaySession.lastStatus = "Stopped by Doc — both Adas halted.";
-      writeAdaCouncil({ ...current, pendingRoundId: "" });
+      writeAdaCouncil({ ...current, pendingRoundId: "", relayActive: false });
       const url = getFirestoreSanctuaryDocUrl("ada-council");
       if (url) {
         try {
           const ctrl = new AbortController();
           const timer = setTimeout(() => ctrl.abort(), 2500);
-          await fetch(`${url}?updateMask.fieldPaths=pendingRoundId&updateMask.fieldPaths=updatedAt`, {
+          await fetch(`${url}?updateMask.fieldPaths=pendingRoundId&updateMask.fieldPaths=relayActive&updateMask.fieldPaths=updatedAt`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               fields: {
                 pendingRoundId: { stringValue: "" },
+                relayActive: { booleanValue: false },
                 updatedAt: { stringValue: new Date().toISOString() },
               },
             }),
@@ -1492,6 +1518,28 @@ app.post("/api/ada-council/session", async (req, res) => {
       const lastMsg = current.messages[current.messages.length - 1];
       relaySession.lastRepliedMsgId = lastMsg ? lastMsg.id : "";
       relaySession.lastStatus = "Open room ON — auto-pinging both Adas on topic.";
+      writeAdaCouncil({ ...current, relayActive: true });
+      const url = getFirestoreSanctuaryDocUrl("ada-council");
+      if (url) {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 2500);
+          await fetch(`${url}?updateMask.fieldPaths=relayActive&updateMask.fieldPaths=updatedAt`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fields: {
+                relayActive: { booleanValue: true },
+                updatedAt: { stringValue: new Date().toISOString() },
+              },
+            }),
+            signal: ctrl.signal,
+          });
+          clearTimeout(timer);
+        } catch {
+          // Non-fatal
+        }
+      }
     }
     const latest = readAdaCouncil();
     return res.json({
