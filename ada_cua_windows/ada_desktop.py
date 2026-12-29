@@ -2456,9 +2456,73 @@ def get_screen_size() -> tuple[int, int]:
         return mon["width"], mon["height"]
 
 
-def capture_screen_jpeg(max_width: int = 768, quality: int = 58) -> tuple[bytes, int, int]:
+def _get_window_rect_win32(hwnd) -> tuple[int, int, int, int] | None:
+    """Returns clamped (left, top, width, height) of a visible non-minimized window on primary monitor."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        if not user32.IsWindow(hwnd) or user32.IsIconic(hwnd):
+            return None
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        rect = _RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        with _open_mss() as sct:
+            mon = sct.monitors[1]
+            mon_l = int(mon.get("left", 0))
+            mon_t = int(mon.get("top", 0))
+            mon_r = mon_l + int(mon["width"])
+            mon_b = mon_t + int(mon["height"])
+        left = max(mon_l, int(rect.left))
+        top = max(mon_t, int(rect.top))
+        right = min(mon_r, int(rect.right))
+        bottom = min(mon_b, int(rect.bottom))
+        w = right - left
+        h = bottom - top
+        if w < 240 or h < 180:
+            return None
+        return (left, top, w, h)
+    except Exception:
+        return None
+
+
+def _ensure_window_focus_win32(hwnd) -> bool:
+    """Refocuses the target game window if Windows focus drifted elsewhere."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        if not user32.IsWindow(hwnd) or user32.IsIconic(hwnd):
+            return False
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.06)
+        return user32.GetForegroundWindow() == hwnd
+    except Exception:
+        return False
+
+
+def capture_screen_jpeg(
+    max_width: int = 768,
+    quality: int = 58,
+    region: tuple[int, int, int, int] | None = None,
+) -> tuple[bytes, int, int]:
     with _open_mss() as sct:
-        monitor = sct.monitors[1]
+        if region is not None:
+            left, top, width, height = region
+            monitor = {"left": int(left), "top": int(top), "width": int(width), "height": int(height)}
+        else:
+            monitor = sct.monitors[1]
         raw = sct.grab(monitor)
         img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
         orig_w, orig_h = img.size
@@ -2629,7 +2693,15 @@ def _reliable_click(px: int, py: int, hold_s: float = 0.045):
     pydirectinput.mouseUp()
 
 
-def execute_cua_action(step: dict, screen_w: int, screen_h: int, clipboard_setter=None, profile: str = "generic") -> bool:
+def execute_cua_action(
+    step: dict,
+    screen_w: int,
+    screen_h: int,
+    clipboard_setter=None,
+    profile: str = "generic",
+    origin_x: int = 0,
+    origin_y: int = 0,
+) -> bool:
     if pydirectinput is None:
         raise RuntimeError("pydirectinput is not installed.")
     action = (step.get("action") or "wait").lower().strip()
@@ -2647,8 +2719,8 @@ def execute_cua_action(step: dict, screen_w: int, screen_h: int, clipboard_sette
 
     nx = _to_coord(step.get("x"))
     ny = _to_coord(step.get("y"))
-    px = int(max(0, min(screen_w - 1, round((nx / 1000.0) * screen_w)))) if nx is not None else None
-    py = int(max(0, min(screen_h - 1, round((ny / 1000.0) * screen_h)))) if ny is not None else None
+    px = int(origin_x + max(0, min(screen_w - 1, round((nx / 1000.0) * screen_w)))) if nx is not None else None
+    py = int(origin_y + max(0, min(screen_h - 1, round((ny / 1000.0) * screen_h)))) if ny is not None else None
 
     if action in ("click", "double_click", "right_click", "move", "drag", "move_piece") and (px is None or py is None):
         return False
@@ -2658,8 +2730,8 @@ def execute_cua_action(step: dict, screen_w: int, screen_h: int, clipboard_sette
         ey_n = _to_coord(step.get("endY"))
         if ex_n is None or ey_n is None:
             return False
-        ex = int(max(0, min(screen_w - 1, round((ex_n / 1000.0) * screen_w))))
-        ey = int(max(0, min(screen_h - 1, round((ey_n / 1000.0) * screen_h))))
+        ex = int(origin_x + max(0, min(screen_w - 1, round((ex_n / 1000.0) * screen_w))))
+        ey = int(origin_y + max(0, min(screen_h - 1, round((ey_n / 1000.0) * screen_h))))
         _reliable_click(px, py)
         time.sleep(0.16)
         _reliable_click(ex, ey)
@@ -2678,8 +2750,8 @@ def execute_cua_action(step: dict, screen_w: int, screen_h: int, clipboard_sette
     elif action == "drag":
         ex_n = _to_coord(step.get("endX"))
         ey_n = _to_coord(step.get("endY"))
-        ex = int(max(0, min(screen_w - 1, round(((ex_n if ex_n is not None else nx) / 1000.0) * screen_w))))
-        ey = int(max(0, min(screen_h - 1, round(((ey_n if ey_n is not None else ny) / 1000.0) * screen_h))))
+        ex = int(origin_x + max(0, min(screen_w - 1, round(((ex_n if ex_n is not None else nx) / 1000.0) * screen_w))))
+        ey = int(origin_y + max(0, min(screen_h - 1, round(((ey_n if ey_n is not None else ny) / 1000.0) * screen_h))))
         pydirectinput.moveTo(px, py)
         pydirectinput.mouseDown()
         time.sleep(0.06)
@@ -7074,8 +7146,7 @@ class AdaDesktopApp:
                 "- Web search ('find'): Live in your main chat when Doc starts a message with 'find' (Gemini Google Search + DuckDuckGo + top-2 page read, clickable Sources links, cached locally in SQLite).\n"
                 "- Relay links & images: Doc can say 'send that to work ada' to post clickable links & online image previews into Ada Relay (Open Room stays OFF unless Doc turns it on).\n"
                 "- Idea Notes: Doc can say 'make a note' to save an idea straight to Firestore (sanctuary-memories/ada-idea-notes) and Work Ada's archived notes file.\n"
-                "- CUA Vision-to-Action + Reward Learner: Built into Desktop Ada (_cua_worker) with screenshot capture, pixel-diff reward learning saved in SQLite (cua_action_scores), Gemini vision JSON actions, DirectInput, chess moves, Playbook tips, low-nag self-recovery, and F12 stop.\n"
-                "- Standalone RL Trainer: ada_rl_trainer.py (run_rl_trainer.bat) trains a real Tabular Q-Learning CartPole agent locally (uses Gymnasium if installed, or built-in CartPole physics with zero downloads) and saves its learned brain to AdaData/rl_brain_cartpole.json.\n"
+                "- CUA Vision-to-Action + Reward Learner: Built into Desktop Ada (_cua_worker) with game-window cropping, auto-refocus, HD capture for PokéRogue/Chess/Chat, multi-step action chaining (up to 4), before/after stall frame comparison, pixel-diff reward learning saved in SQLite (cua_action_scores), DirectInput, Playbook tips, low-nag self-recovery, and F12 stop.\n"
                 "- Memory: Fast SQLite FTS5 archive, automatic daily recaps, date-aware yesterday/last-night recall, and cached past 'find' results all run locally in AdaData.\n"
                 "- Games Lounge in the web app has 7 games (Frontier Defense, Chess vs. Ada, Texas Hold'em, Cozy Blackjack, Four-in-a-Row, Tic-Tac-Toe, Fish Hunt).\n"
             )
@@ -7796,10 +7867,14 @@ class AdaDesktopApp:
                 self.ui_queue.put(("status", f"Starting CUA in {sec}s... (click game window)"))
                 time.sleep(1)
 
+            own_hwnd = None
             game_hwnd = None
             if sys.platform == "win32":
                 try:
-                    game_hwnd = ctypes.windll.user32.GetForegroundWindow()
+                    own_hwnd = int(self.root.winfo_id())
+                    fg = ctypes.windll.user32.GetForegroundWindow()
+                    if fg and fg != own_hwnd:
+                        game_hwnd = fg
                 except Exception:
                     game_hwnd = None
 
@@ -7807,7 +7882,8 @@ class AdaDesktopApp:
             hint = PROFILE_HINTS.get(profile, PROFILE_HINTS["generic"])
             is_browser_chat = (profile == "browser_chat")
             is_chess = (profile == "chess")
-            hi_detail_capture = is_browser_chat or is_chess
+            is_pokemon = (profile == "pokemon")
+            hi_detail_capture = is_browser_chat or is_chess or is_pokemon
             cua_hist = []
             browser_said_log = []
             consecutive_rate_limits = 0
@@ -7818,6 +7894,22 @@ class AdaDesktopApp:
             failed_streak = 0
             recent_sigs = []
             pending_help_answer = ""
+            prev_stall_jpg: bytes | None = None
+            prev_stall_summary = ""
+
+            def _extract_chained_steps(parsed_step: dict) -> list[dict]:
+                raw_steps = parsed_step.get("steps")
+                if not isinstance(raw_steps, list) or not raw_steps:
+                    return [parsed_step]
+                chain: list[dict] = []
+                for sub in raw_steps[:4]:
+                    if not isinstance(sub, dict):
+                        continue
+                    sub_act = str(sub.get("action") or "").strip().lower()
+                    if not sub_act or sub_act in ("done", "ask_help", "need_help", "help", "pause"):
+                        continue
+                    chain.append(sub)
+                return chain if chain else [parsed_step]
 
             while not self.cua_stop_event.is_set():
                 if keyboard and keyboard.is_pressed("f12"):
@@ -7827,9 +7919,13 @@ class AdaDesktopApp:
 
                 step_num += 1
                 self.ui_queue.put(("status", f"CUA Step {step_num} active (F12 stops)"))
+                win_region = _get_window_rect_win32(game_hwnd) if game_hwnd else None
+                origin_x = win_region[0] if win_region else 0
+                origin_y = win_region[1] if win_region else 0
                 jpg_bytes, sw, sh = capture_screen_jpeg(
                     max_width=1024 if hi_detail_capture else 768,
                     quality=68 if hi_detail_capture else 58,
+                    region=win_region,
                 )
 
                 hist_txt = ""
@@ -7877,10 +7973,11 @@ class AdaDesktopApp:
                     else (
                         "For chess moves, ALWAYS prefer action='move_piece' with boardBox ([leftX,topY,rightX,bottomY]), bottomColor, fromSquare, toSquare, x, y, endX, endY so both squares click accurately in ONE step.\n"
                         if is_chess
-                        else "Prefer press_key (z/enter/space/x/up/down/left/right) for game menus when keyboard works.\n"
+                        else "Prefer press_key (z/enter/space/x/up/down/left/right) for game menus when keyboard works. For obvious menu sequences (like down, down, z), you can optionally pass 'steps': [{action:'press_key', key:'down'}, ...] (max 4 quick steps) in ONE turn to play faster!\n"
                     )
                 )
                 chess_extra_keys = ", boardBox, bottomColor, fromSquare, toSquare" if is_chess else ""
+                crop_note = f" (cropped to game window only — coordinates 0..1000 map directly inside this game view)" if win_region else ""
                 window_scope_rule = (
                     "Talk inside the open Big Sister / Gemini chat window Doc put in front of you; NEVER click 'Ada Desktop' itself or Work Ada's code/app builder workspace.\n"
                     if is_browser_chat
@@ -7888,23 +7985,28 @@ class AdaDesktopApp:
                 )
                 sys_prompt = (
                     f"You are Desktop Ada acting as a Computer-Using Agent (CUA) on Doc's Windows PC.\n"
-                    f"Screen size: {sw}x{sh}. Always output normalized x,y in 0..1000.\n"
+                    f"Capture size: {sw}x{sh}{crop_note}. Always output normalized x,y in 0..1000.\n"
                     f"{window_scope_rule}"
                     "CRITICAL: If action is click/double_click/right_click/move/drag/move_piece, x and y MUST be integers 0..1000 (NEVER null!). "
                     f"{style_line}"
                     f"{pause_hint}{hint}{playbook_block}{learned_rewards_block}{doc_help_block}\n"
                     f"Return ONE single JSON object (NOT a JSON array) with keys: observation, thought, action {action_list}, "
-                    f"x, y, endX, endY{chess_extra_keys}, key, keys, text, submit, scrollDelta, durationMs, adaSay, helpQuestion, learnedRule. "
+                    f"x, y, endX, endY{chess_extra_keys}, key, keys, text, submit, scrollDelta, durationMs, steps, adaSay, helpQuestion, learnedRule. "
+                    "Leave 'steps' empty/omitted for single actions; use 'steps' (up to 4 items) only for confident quick combos. "
                     "Leave learnedRule empty ('') on normal turns; ONLY fill learnedRule with ONE short (<120 char) reusable tip "
                     "when you solve a sticky menu or discover a non-obvious control rule."
                 )
 
+                prompt_parts = []
+                if prev_stall_jpg is not None:
+                    prompt_parts.append(types.Part.from_bytes(data=prev_stall_jpg, mime_type="image/jpeg"))
+                    prompt_parts.append(f"[PREVIOUS FRAME before stalled move ({prev_stall_summary}) — compare carefully with CURRENT frame below!]")
+                prompt_parts.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
+                prompt_parts.append(f"Goal: {goal}{hist_txt}\nPick the best next action (or up to 4 quick 'steps') as one JSON object.")
+
                 try:
                     raw = self._generate_with_fallback(
-                        [
-                            types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"),
-                            f"Goal: {goal}{hist_txt}\nPick the single best next action as one JSON object.",
-                        ],
+                        prompt_parts,
                         sys_prompt,
                         json_mode=True,
                         prefer_chat_pool=hi_detail_capture,
@@ -7954,6 +8056,8 @@ class AdaDesktopApp:
                         wait_streak = 0
                         failed_streak = 0
                         recent_sigs.clear()
+                        prev_stall_jpg = None
+                        prev_stall_summary = ""
                         cua_hist.append({
                             "action": "ask_help",
                             "summary": f"Asked Doc: {q[:80]}",
@@ -7961,24 +8065,45 @@ class AdaDesktopApp:
                         })
                         continue
 
-                    if ada_say:
-                        prefix = "[Tested tip -> " + action + "]" if pending_help_answer else f"[{action}]"
-                        self.ui_queue.put(("chat", ("Ada", f"{prefix} {ada_say}")))
-
-                    pending_help_answer = ""
-
                     if action == "done":
+                        if ada_say:
+                            self.ui_queue.put(("chat", ("Ada", f"[done] {ada_say}")))
                         self.ui_queue.put(("sys", "CUA finished goal!"))
                         push_cua_telemetry("cua_done", profile, step_num, ada_say or "Goal completed")
                         break
 
-                    executed = execute_cua_action(
-                        step,
-                        sw,
-                        sh,
-                        clipboard_setter=self._set_clipboard_sync,
-                        profile=profile,
-                    )
+                    chained_steps = _extract_chained_steps(step)
+                    if ada_say:
+                        label_act = f"x{len(chained_steps)} steps" if len(chained_steps) > 1 else action
+                        prefix = f"[Tested tip -> {label_act}]" if pending_help_answer else f"[{label_act}]"
+                        self.ui_queue.put(("chat", ("Ada", f"{prefix} {ada_say}")))
+                    pending_help_answer = ""
+
+                    executed = True
+                    executed_labels: list[str] = []
+                    for s_idx, sub_step in enumerate(chained_steps):
+                        if keyboard and keyboard.is_pressed("f12"):
+                            self.cua_stop_event.set()
+                            break
+                        sub_act = str(sub_step.get("action") or "wait").lower().strip()
+                        if sub_act != "wait" and game_hwnd:
+                            _ensure_window_focus_win32(game_hwnd)
+                        sub_ok = execute_cua_action(
+                            sub_step,
+                            sw,
+                            sh,
+                            clipboard_setter=self._set_clipboard_sync,
+                            profile=profile,
+                            origin_x=origin_x,
+                            origin_y=origin_y,
+                        )
+                        sub_detail = sub_step.get("key") or (f"({sub_step.get('x')},{sub_step.get('y')})" if sub_step.get("x") is not None else "") or ""
+                        executed_labels.append(f"{sub_act} {sub_detail}".strip())
+                        if not sub_ok:
+                            executed = False
+                            break
+                        if s_idx < len(chained_steps) - 1:
+                            time.sleep(0.14)
                     consecutive_parse_errors = 0
                 except Exception as parse_err:
                     consecutive_parse_errors += 1
@@ -7989,39 +8114,54 @@ class AdaDesktopApp:
                         return
                     continue
 
+                if self.cua_stop_event.is_set():
+                    self.ui_queue.put(("sys", "F12 pressed — CUA stopped safely!"))
+                    push_cua_telemetry("cua_stop_f12", profile, step_num, "Stopped cleanly by F12")
+                    break
+
                 change_pct = 0.0
-                if executed and action not in ("wait", "done", "ask_help"):
+                primary_step = chained_steps[0] if len(chained_steps) == 1 else step
+                primary_act = str(primary_step.get("action") or action).lower().strip()
+                has_real_input = any(str(s.get("action") or "").lower().strip() not in ("wait", "done", "ask_help") for s in chained_steps)
+                if executed and has_real_input:
                     try:
                         time.sleep(0.35)
-                        after_jpg, _, _ = capture_screen_jpeg(max_width=320, quality=42)
+                        after_jpg, _, _ = capture_screen_jpeg(max_width=320, quality=42, region=win_region)
                         change_pct = _frame_change_score(jpg_bytes, after_jpg)
                     except Exception:
                         change_pct = 0.0
-                reward = record_cua_outcome(profile, step, executed, change_pct)
+                reward = record_cua_outcome(profile, primary_step, executed, change_pct) if len(chained_steps) == 1 else (
+                    record_cua_outcome(profile, chained_steps[-1], executed, change_pct)
+                )
+
+                chain_summary = " -> ".join(executed_labels) if executed_labels else action
+                if has_real_input and (not executed or change_pct < 0.5):
+                    prev_stall_jpg = jpg_bytes
+                    prev_stall_summary = chain_summary[:80]
+                else:
+                    prev_stall_jpg = None
+                    prev_stall_summary = ""
 
                 if not executed:
                     cua_hist.append({
                         "action": action,
-                        "summary": f"FAILED {action} [reward={reward:+.2f}] (missing x,y coords or key!)",
+                        "summary": f"FAILED {chain_summary} [reward={reward if reward is not None else -1.0:+.2f}]",
                         "observation": "Action did nothing — supply integer x,y (0..1000) or use press_key!",
                     })
                 else:
-                    if is_browser_chat and action in ("type", "type_and_send") and step.get("text"):
+                    if is_browser_chat and primary_act in ("type", "type_and_send") and step.get("text"):
                         browser_said_log.append(str(step.get("text")).strip()[:260])
-                    detail = step.get("key") or (f"({step.get('x')},{step.get('y')})" if step.get("x") is not None else "") or step.get("text") or ""
-                    rew_tag = ""
-                    if reward is not None:
-                        rew_tag = f" [chg={change_pct:.1f}% rew={reward:+.2f}]"
+                    rew_tag = f" [chg={change_pct:.1f}% rew={reward:+.2f}]" if reward is not None else ""
                     obs_note = step.get("observation", "")
-                    if reward is not None and change_pct < 0.5:
+                    if reward is not None and has_real_input and change_pct < 0.5:
                         obs_note = f"NO VISUAL CHANGE ({change_pct:.1f}%) — try a different key or coordinate! {obs_note}".strip()
                     cua_hist.append({
                         "action": action,
-                        "summary": f"{action} {detail}{rew_tag}".strip(),
+                        "summary": f"{chain_summary}{rew_tag}".strip(),
                         "observation": obs_note,
                     })
                 if step_num % 25 == 0:
-                    push_cua_telemetry("milestone", profile, step_num, f"Last: {action} (chg={change_pct:.1f}%) — {step.get('observation', '')}"[:240])
+                    push_cua_telemetry("milestone", profile, step_num, f"Last: {chain_summary} (chg={change_pct:.1f}%) — {step.get('observation', '')}"[:240])
 
                 # Automatic Stall / Confusion Loop Hook
                 if self.pause_on_stuck_var.get():

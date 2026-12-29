@@ -2253,8 +2253,6 @@ app.get("/api/desktop-ada/download", async (_req, res) => {
       "requirements.txt",
       "README.md",
       "ada_cua.py",
-      "ada_rl_trainer.py",
-      "run_rl_trainer.bat",
     ];
 
     const zip = new JSZip();

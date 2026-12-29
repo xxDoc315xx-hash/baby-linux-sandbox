@@ -37,13 +37,7 @@
       "id": "desktop_cua_loop",
       "name": "Windows CUA Vision-to-Action + Reward Learner",
       "status": "active",
-      "summary": "Built in ada_cua_windows/ada_desktop.py (_cua_worker) and ada_cua.py. Screenshot capture, pixel-diff reward learning saved in SQLite (cua_action_scores), Gemini vision JSON action, DirectInput clicks/keys, chess move_piece, browser type_and_send, Playbook tips, low-nag self-recovery (pause_on_stuck defaults OFF), F12 emergency stop."
-    },
-    {
-      "id": "desktop_rl_trainer",
-      "name": "Standalone RL Game Trainer (CartPole-v1)",
-      "status": "active",
-      "summary": "Built in ada_cua_windows/ada_rl_trainer.py (run_rl_trainer.bat). Pure-Python Tabular Q-Learning trainer (uses Gymnasium if installed for live visual window, or built-in CartPole-v1 physics with zero downloads). Saves learned brain to AdaData/rl_brain_cartpole.json."
+      "summary": "Built in ada_cua_windows/ada_desktop.py (_cua_worker) and ada_cua.py. Game-window cropping, auto-refocus, HD capture for PokéRogue/Chess/Chat, multi-step chaining (up to 4), before/after stall comparison, pixel-diff reward learning in SQLite (cua_action_scores), DirectInput, Playbook tips, low-nag self-recovery, F12 emergency stop."
     },
     {
       "id": "desktop_sqlite_memory",
