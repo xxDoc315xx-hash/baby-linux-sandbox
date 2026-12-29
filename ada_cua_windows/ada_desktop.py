@@ -7614,6 +7614,8 @@ class AdaDesktopApp:
         """
         Execute explicit, safe Win32/UIA/CDP requests straight from chat without hijacking the mouse.
         Returns (output_text, feed_to_ai) or None when the message is normal chat.
+        Uses clean verb+target regexes so natural phrasing ("look at the tabs", "check chrome", etc.)
+        always hits the REAL hook instead of falling through to Gemini.
         """
         if sys_hooks is None:
             return None
@@ -7621,11 +7623,15 @@ class AdaDesktopApp:
         low = clean.lower().rstrip("?.!")
         if not low:
             return None
+        # Never hijack explicit 'find ...' web searches
+        if low.startswith("find "):
+            return None
 
-        if low in ("system status", "hook status", "hooks status", "check hooks"):
-            return sys_hooks.build_system_status_summary(), False
+        # Always-explicit status check
+        if re.search(r"\b(system status|hook status|hooks status|check hooks|are hooks working|is the hook working)\b", low):
+            return "[REAL HOOK OUTPUT — ada_system_hooks.py]\n" + sys_hooks.build_system_status_summary(), False
 
-        # Detect conversational follow-ups ("yes", "try again", "look again", "try and look") right after Ada talked about tabs/CDP
+        # Detect conversational follow-ups right after Ada talked about tabs/CDP
         last_ada_low = ""
         try:
             with _chat_hist_lock:
@@ -7635,81 +7641,81 @@ class AdaDesktopApp:
                         break
         except Exception:
             last_ada_low = ""
-        prev_was_cdp = any(k in last_ada_low for k in ("cdp", "tabs", "tab", "debug port", "cosmic creators", "read what's on", "browser hook"))
+        prev_was_cdp = any(k in last_ada_low for k in ("cdp", "tabs", "tab", "debug port", "browser hook", "active tabs", "real cdp"))
 
-        if any(p in low for p in ("what windows are open", "list windows", "open windows", "show windows")):
-            wins = sys_hooks.list_open_windows()
-            if not wins:
-                return "No visible Windows windows found (or not running on Windows).", False
-            lines = [f"- {'[ACTIVE] ' if w['is_active'] else ''}{w['title']}" for w in wins[:15]]
-            return "Open windows right now:\n" + "\n".join(lines), False
-
+        # Focus/switch window
         m_focus = re.match(r"^(?:focus|switch to|bring up)\s+(.+)$", clean, flags=re.IGNORECASE)
         if m_focus:
             target = m_focus.group(1).strip().strip("\"'")
             ok, out = sys_hooks.focus_window_by_title(target)
-            return out, False
+            return f"[REAL HOOK OUTPUT — Win32]\n{out}", False
 
+        # Safe allowlisted app/URL launch
         m_open = re.match(r"^(?:open|launch)\s+(.+)$", clean, flags=re.IGNORECASE)
         if m_open:
             target = m_open.group(1).strip().strip("\"'")
-            # Only intercept obvious app names or http(s) URLs so normal chat ("open up about...") passes through
             if target.lower() in sys_hooks.SAFE_APP_ALLOWLIST or re.match(r"^https?://\S+$", target, flags=re.IGNORECASE):
                 ok, out = sys_hooks.launch_safe_app(target)
-                return out, False
+                return f"[REAL HOOK OUTPUT — Win32]\n{out}", False
 
-        if any(p in low for p in ("read clipboard", "what's on my clipboard", "whats on my clipboard", "check clipboard", "show clipboard")):
+        # Win32 open windows list
+        if re.search(r"\bwindows?\b", low) and re.search(r"\b(open|list|show|see|check|what|which|look|running|active)\b", low):
+            wins = sys_hooks.list_open_windows()
+            if not wins:
+                return "[REAL HOOK OUTPUT — Win32]\nNo visible Windows windows found (or not running on Windows).", False
+            lines = [f"- {'[ACTIVE] ' if w['is_active'] else ''}{w['title']}" for w in wins[:15]]
+            return "[REAL HOOK OUTPUT — Win32]\nOpen windows right now:\n" + "\n".join(lines), False
+
+        # Win32 clipboard read
+        if re.search(r"\bclipboard\b", low) and re.search(r"\b(read|check|show|what|whats|see|look|paste|get|grab|on)\b", low):
             ok, out = sys_hooks.read_clipboard_text()
             if not ok:
-                return f"Clipboard check failed: {out}", False
+                return f"[REAL HOOK OUTPUT — Win32]\nClipboard check failed: {out}", False
             if not out:
-                return "Your clipboard is empty (or doesn't have plain text).", False
-            return f"Clipboard text:\n{out[:1200]}", True
+                return "[REAL HOOK OUTPUT — Win32]\nYour clipboard is empty (or doesn't have plain text).", False
+            return f"[REAL HOOK OUTPUT — Win32]\nClipboard text:\n{out[:1200]}", False
 
-        wants_tab_list = any(
-            p in low for p in (
-                "what tabs are open", "list tabs", "browser tabs", "cdp tabs", "open tabs",
-                "see the other chrome tabs", "other chrome tabs", "check tabs", "show tabs",
-                "so you can see the web", "see the web now",
-            )
-        )
-        if wants_tab_list:
-            tabs = sys_hooks.cdp_list_tabs()
-            if not tabs:
-                return (
-                    "No CDP browser tabs reachable on 127.0.0.1:9222. "
-                    "To let me read/control browser tabs in the background without stealing your mouse, "
-                    "start Chrome or Edge with: --remote-debugging-port=9222 --user-data-dir=<separate_folder>."
-                ), False
-            lines = [f"{i+1}. {t['title'] or '(untitled)'} — {t['url']}" for i, t in enumerate(tabs[:15])]
-            return f"Real CDP tabs on 127.0.0.1:9222 ({len(tabs)} total):\n" + "\n".join(lines), False
+        # Windows UIA controls read
+        if re.search(r"\b(buttons?|controls?|uia)\b", low) and re.search(r"\b(read|list|show|check|see|what|scan|look|get)\b", low):
+            info = sys_hooks.get_active_window_info()
+            if not info or not info.get("hwnd"):
+                return "[REAL HOOK OUTPUT — UIA]\nWindows UIA isn't available here (non-Windows or no active window).", False
+            controls = sys_hooks.read_window_uia_controls(info["hwnd"], max_items=25)
+            if not controls:
+                return f"[REAL HOOK OUTPUT — UIA]\nActive window '{info.get('title', '')}' exposed no readable UIA controls (might be a custom game canvas).", False
+            lines = [f"- [{c.get('type')}] {c.get('name')}" for c in controls[:25]]
+            return f"[REAL HOOK OUTPUT — UIA]\nReadable controls in '{info.get('title', '')}':\n" + "\n".join(lines), False
 
-        explicit_cdp_read = any(
-            p in low for p in (
-                "read tab", "read my browser tab", "read browser tab", "what's on my browser tab",
-                "whats on my browser tab", "what tab is open", "pull the cdp", "pull cdp",
-                "raw cdp", "check the tab", "read the tab", "read the page", "check the page",
-                "test the hook", "use the hook", "read it via cdp", "dump cdp",
-            )
-        )
-        followup_cdp_read = prev_was_cdp and low in (
+        # Chrome / Edge CDP read (natural verb + tab/cdp/browser/chrome/page OR follow-up!)
+        has_cdp_noun = bool(re.search(r"\b(tabs?|cdp|chrome|edge|browser|page|web)\b", low))
+        has_read_verb = bool(re.search(r"\b(look|see|check|read|list|show|pull|dump|what|whats|which|get|grab|peek|view|tell|fetch|scan|inspect|test|use|open|live)\b", low))
+        is_direct_cdp = has_cdp_noun and has_read_verb and not re.search(r"\b(how do i|how to|why does|why is|switch .* debug|debug mode|flag|install|setup|explain)\b", low)
+        is_followup_cdp = prev_was_cdp and low in (
             "yes", "yeah", "yep", "sure", "ok", "okay", "do it", "try again",
-            "look again", "try and look", "try looking", "check again", "pull it", "look",
+            "look again", "try and look", "try looking", "check again", "pull it", "look", "now",
         )
-        if explicit_cdp_read or followup_cdp_read:
+        if is_direct_cdp or is_followup_cdp:
             tabs = sys_hooks.cdp_list_tabs()
             if not tabs:
                 return (
-                    "CDP isn't reachable on 127.0.0.1:9222 right now (0 tabs returned). "
-                    "Make sure Chrome/Edge was started with --remote-debugging-port=9222 --user-data-dir=<separate_folder>."
+                    "[REAL HOOK OUTPUT — CDP]\n"
+                    "CDP returned 0 tabs on 127.0.0.1:9222.\n"
+                    "Make sure Chrome/Edge was started with: --remote-debugging-port=9222 --user-data-dir=<separate_folder>"
                 ), False
             tab_lines = [f"{i+1}. {t['title'] or '(untitled)'} — {t['url']}" for i, t in enumerate(tabs[:12])]
+            wants_list_only = bool(re.search(r"\btabs\b", low)) and not bool(re.search(r"\b(read|pull|dump|page|text|inside|content|button)\b", low))
+            if wants_list_only:
+                return (
+                    f"[REAL HOOK OUTPUT — CDP]\n"
+                    f"Real tabs on 127.0.0.1:9222 ({len(tabs)} total):\n" + "\n".join(tab_lines)
+                ), False
             tab = sys_hooks.cdp_pick_tab() or tabs[0]
             try:
                 snap = sys_hooks.cdp_read_page_snapshot(tab, max_chars=1000)
                 btns = ", ".join((snap.get("buttons") or [])[:12])
                 summary = (
-                    f"Real CDP output ({len(tabs)} tab{'s' if len(tabs) != 1 else ''} on 127.0.0.1:9222):\n"
+                    f"[REAL HOOK OUTPUT — CDP]\n"
+                    f"Real tabs on 127.0.0.1:9222 ({len(tabs)} total):\n"
                     + "\n".join(tab_lines)
                     + f"\n\nActive read: {snap.get('title', '(untitled)')}\n"
                     f"URL: {snap.get('url', '')}\n"
@@ -7720,19 +7726,10 @@ class AdaDesktopApp:
                 return summary, False
             except Exception as err:
                 return (
-                    f"CDP found {len(tabs)} tab(s):\n" + "\n".join(tab_lines)
+                    f"[REAL HOOK OUTPUT — CDP]\n"
+                    f"Found {len(tabs)} tab(s):\n" + "\n".join(tab_lines)
                     + f"\n\nRead error on '{tab.get('title', '')}': {type(err).__name__}: {err}"
                 ), False
-
-        if any(p in low for p in ("read buttons", "read controls", "list buttons", "list controls", "uia controls")):
-            info = sys_hooks.get_active_window_info()
-            if not info or not info.get("hwnd"):
-                return "Windows UIA isn't available here (non-Windows or no active window).", False
-            controls = sys_hooks.read_window_uia_controls(info["hwnd"], max_items=25)
-            if not controls:
-                return f"Active window '{info.get('title', '')}' exposed no readable UIA controls (might be a custom game canvas).", False
-            lines = [f"- [{c.get('type')}] {c.get('name')}" for c in controls[:25]]
-            return f"Readable UIA controls in '{info.get('title', '')}':\n" + "\n".join(lines), False
 
         return None
 
@@ -7788,6 +7785,7 @@ class AdaDesktopApp:
                         save_local_chat_history(self.chat_history)
                     self.ui_queue.put(("chat", ("Ada", direct_reply, [])))
                     self.ui_queue.put(("status", "Ran live system hook (no mouse hijack)."))
+                    threading.Thread(target=push_desktop_turn_to_bridge, args=(msg, direct_reply, turn_ts), daemon=True).start()
                     return
                 sys_hook_context = f"\n\n[LIVE SYSTEM HOOK OUTPUT (Real data from Doc's PC right now)]:\n{direct_reply}\n"
             else:
