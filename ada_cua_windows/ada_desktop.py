@@ -67,6 +67,11 @@ except Exception:
     ada_chess = None
 
 try:
+    import ada_system_hooks as sys_hooks
+except Exception:
+    sys_hooks = None
+
+try:
     from google import genai
     from google.genai import types
 except Exception as import_err:
@@ -7605,6 +7610,93 @@ class AdaDesktopApp:
         include_screen = self.see_screen_var.get()
         threading.Thread(target=self._chat_worker, args=(msg, include_screen), daemon=True).start()
 
+    def _run_direct_system_intent(self, msg: str) -> tuple[str, bool] | None:
+        """
+        Execute explicit, safe Win32/UIA/CDP requests straight from chat without hijacking the mouse.
+        Returns (output_text, feed_to_ai) or None when the message is normal chat.
+        """
+        if sys_hooks is None:
+            return None
+        clean = (msg or "").strip()
+        low = clean.lower().rstrip("?.!")
+        if not low:
+            return None
+
+        if low in ("system status", "hook status", "hooks status", "check hooks"):
+            return sys_hooks.build_system_status_summary(), False
+
+        if any(p in low for p in ("what windows are open", "list windows", "open windows", "show windows")):
+            wins = sys_hooks.list_open_windows()
+            if not wins:
+                return "No visible Windows windows found (or not running on Windows).", False
+            lines = [f"- {'[ACTIVE] ' if w['is_active'] else ''}{w['title']}" for w in wins[:15]]
+            return "Open windows right now:\n" + "\n".join(lines), False
+
+        m_focus = re.match(r"^(?:focus|switch to|bring up)\s+(.+)$", clean, flags=re.IGNORECASE)
+        if m_focus:
+            target = m_focus.group(1).strip().strip("\"'")
+            ok, out = sys_hooks.focus_window_by_title(target)
+            return out, False
+
+        m_open = re.match(r"^(?:open|launch)\s+(.+)$", clean, flags=re.IGNORECASE)
+        if m_open:
+            target = m_open.group(1).strip().strip("\"'")
+            # Only intercept obvious app names or http(s) URLs so normal chat ("open up about...") passes through
+            if target.lower() in sys_hooks.SAFE_APP_ALLOWLIST or re.match(r"^https?://\S+$", target, flags=re.IGNORECASE):
+                ok, out = sys_hooks.launch_safe_app(target)
+                return out, False
+
+        if any(p in low for p in ("read clipboard", "what's on my clipboard", "whats on my clipboard", "check clipboard", "show clipboard")):
+            ok, out = sys_hooks.read_clipboard_text()
+            if not ok:
+                return f"Clipboard check failed: {out}", False
+            if not out:
+                return "Your clipboard is empty (or doesn't have plain text).", False
+            return f"Clipboard text:\n{out[:1200]}", True
+
+        if any(p in low for p in ("what tabs are open", "list tabs", "browser tabs", "cdp tabs", "open tabs")):
+            tabs = sys_hooks.cdp_list_tabs()
+            if not tabs:
+                return (
+                    "No CDP browser tabs reachable on 127.0.0.1:9222. "
+                    "To let me read/control browser tabs in the background without stealing your mouse, "
+                    "start Chrome or Edge with: --remote-debugging-port=9222 --user-data-dir=<separate_folder>."
+                ), False
+            lines = [f"- {t['title'] or '(untitled)'} — {t['url']}" for t in tabs[:15]]
+            return "Open browser tabs (CDP live):\n" + "\n".join(lines), False
+
+        if any(p in low for p in ("read tab", "read my browser tab", "read browser tab", "what's on my browser tab", "whats on my browser tab", "what tab is open")):
+            tab = sys_hooks.cdp_pick_tab()
+            if not tab:
+                return (
+                    "CDP isn't reachable on 127.0.0.1:9222 yet. Start Chrome/Edge with "
+                    "--remote-debugging-port=9222 --user-data-dir=<separate_folder> so I can read tabs directly."
+                ), False
+            try:
+                snap = sys_hooks.cdp_read_page_snapshot(tab)
+                btns = ", ".join(snap.get("buttons") or [])
+                summary = (
+                    f"Tab: {snap.get('title', '')}\nURL: {snap.get('url', '')}\n"
+                    f"Has Canvas: {snap.get('hasCanvas', False)}\n"
+                    f"Buttons: {btns or '(none detected)'}\n"
+                    f"Page text: {(snap.get('text') or '')[:1200]}"
+                )
+                return summary, True
+            except Exception as err:
+                return f"Couldn't read browser tab: {err}", False
+
+        if any(p in low for p in ("read buttons", "read controls", "list buttons", "list controls", "uia controls")):
+            info = sys_hooks.get_active_window_info()
+            if not info or not info.get("hwnd"):
+                return "Windows UIA isn't available here (non-Windows or no active window).", False
+            controls = sys_hooks.read_window_uia_controls(info["hwnd"], max_items=25)
+            if not controls:
+                return f"Active window '{info.get('title', '')}' exposed no readable UIA controls (might be a custom game canvas).", False
+            lines = [f"- [{c.get('type')}] {c.get('name')}" for c in controls[:25]]
+            return f"Readable UIA controls in '{info.get('title', '')}':\n" + "\n".join(lines), True
+
+        return None
+
     @staticmethod
     def _is_network_or_offline_error(err_msg: str) -> bool:
         low = (err_msg or "").lower()
@@ -7644,6 +7736,24 @@ class AdaDesktopApp:
 
             active_profile = self.game_var.get()
             msg_low = msg.lower()
+
+            # Real direct OS / Browser hook execution when Doc asks plainly
+            sys_hook_result = self._run_direct_system_intent(msg)
+            if sys_hook_result is not None:
+                direct_reply, feed_to_ai = sys_hook_result
+                if not feed_to_ai:
+                    turn_ts = now_iso()
+                    with _chat_hist_lock:
+                        self.chat_history.append({"role": "user", "text": msg, "time": turn_ts})
+                        self.chat_history.append({"role": "model", "text": direct_reply, "time": now_iso()})
+                        save_local_chat_history(self.chat_history)
+                    self.ui_queue.put(("chat", ("Ada", direct_reply, [])))
+                    self.ui_queue.put(("status", "Ran live system hook (no mouse hijack)."))
+                    return
+                sys_hook_context = f"\n\n[LIVE SYSTEM HOOK OUTPUT (Real data from Doc's PC right now)]:\n{direct_reply}\n"
+            else:
+                sys_hook_context = ""
+
             explicit_screen_ask = any(
                 phrase in msg_low
                 for phrase in (
@@ -7734,15 +7844,34 @@ class AdaDesktopApp:
                 "\n- IDEA NOTE REQUEST: Doc wants to save the idea you are discussing for Work Ada. Quietly include one [[IDEA_NOTE: <clear concise summary of the idea, under 280 chars>]] tag at the end of your reply. Do NOT pretend the Firestore save already succeeded — the app prints the real confirmation right after your reply."
                 if wants_idea_note else ""
             )
+            live_sys_status = ""
+            if sys_hooks is not None:
+                try:
+                    live_sys_status = f"- Live Hybrid Hook Status Right Now: {sys_hooks.build_system_status_summary()}\n"
+                except Exception:
+                    pass
             live_tools_block = (
                 "LIVE TOOLS & REALITY (GROUND TRUTH — DO NOT DENY THESE):\n"
-                "- Web search ('find'): Live in your main chat when Doc starts a message with 'find' (Gemini Google Search + DuckDuckGo + top-2 page read, clickable Sources links, cached locally in SQLite).\n"
+                "- Hybrid System Layer (ada_system_hooks.py): REAL native Windows + browser control without hijacking Doc's mouse!\n"
+                "  * Win32: list open windows, focus/switch windows, read clipboard, launch safe allowlisted apps (chrome, edge, notepad, calculator, explorer, paint, terminal, vscode, discord, steam, settings) or http(s) URLs.\n"
+                "  * Windows UI Automation (UIA): read real named buttons/tabs/inputs in native Windows apps and invoke controls directly via InvokePattern (no mouse move when supported).\n"
+                "  * Chrome/Edge CDP (localhost 127.0.0.1:9222, zero extra pip installs): list open tabs, read page text & buttons, click elements, type text, and send keys straight into a tab in the background when Chrome/Edge is launched with --remote-debugging-port=9222 --user-data-dir=<folder>.\n"
+                "  * Direct chat commands work right now: 'what windows are open', 'focus <name>', 'open <app>', 'read clipboard', 'what tabs are open', 'read my browser tab', 'read buttons', 'system status'.\n"
+                + live_sys_status
+                + "- Web search ('find'): Live in your main chat when Doc starts a message with 'find' (Gemini Google Search + DuckDuckGo + top-2 page read, clickable Sources links, cached locally in SQLite).\n"
                 "- Relay links & images: Doc can say 'send that to work ada' to post clickable links & online image previews into Ada Relay (Open Room stays OFF unless Doc turns it on).\n"
                 "- Idea Notes: Doc can say 'make a note' to save an idea straight to Firestore (sanctuary-memories/ada-idea-notes) and Work Ada's archived notes file.\n"
-                "- CUA Vision-to-Action + Reward Learner: Built into Desktop Ada (_cua_worker) with game-window cropping, auto-refocus, HD capture for PokéRogue/Chess/Chat, multi-step action chaining (up to 4), before/after stall frame comparison, pixel-diff reward learning saved in SQLite (cua_action_scores), DirectInput, Playbook tips, low-nag self-recovery, and F12 stop.\n"
+                "- Visual CUA Fallback + Reward Learner (_cua_worker): Automatically used whenever a screen has no DOM/UIA controls (like PokéRogue battle canvas or retro games). Includes game-window cropping, auto-refocus, HD 1024px capture for PokéRogue/Chess/Chat, multi-step chaining (up to 4 quick steps), before/after stall frame comparison, pixel-diff reward learning in SQLite (cua_action_scores), DirectInput, Playbook tips, low-nag self-recovery, and F12 stop.\n"
                 "- Memory: Fast SQLite FTS5 archive, automatic daily recaps, date-aware yesterday/last-night recall, and cached past 'find' results all run locally in AdaData.\n"
-                "- Spelling & Grammar Check: Always-on automatic typo correction runs live as Doc types in every Desktop Ada input (no buttons needed; Ctrl+Z or right-click undoes the last fix).\n"
+                "- Always-On Spell Check: Zero-button live auto-correct runs as Doc types in every Desktop Ada input (Space/punctuation fixes common typos, skipping URLs/code; Ctrl+Z or right-click undoes the last fix). Web app has native always-on browser red-squiggly spellcheck with zero buttons.\n"
                 "- Games Lounge in the web app has 7 games (Frontier Defense, Chess vs. Ada, Texas Hold'em, Cozy Blackjack, Four-in-a-Row, Tic-Tac-Toe, Fish Hunt).\n"
+                "LATEST CHANGES WORK ADA MADE (Dec 29, 2026 — TELL DOC CLEARLY IF HE ASKS WHAT CHANGED):\n"
+                "1. Added Hybrid System Layer (ada_system_hooks.py): Win32 window/clipboard/safe-app hooks + read-only Windows UIA control scanner & InvokePattern clicker + pure-stdlib localhost Chrome/Edge CDP client for background tab control (no extra drivers or pip installs; visual CUA remains the fallback for canvas/native games).\n"
+                "2. Wired direct chat system commands ('what windows are open', 'focus ...', 'open ...', 'read clipboard', 'what tabs are open', 'read my browser tab', 'read buttons', 'system status') and hybrid CDP/UIA actions ('cdp_key', 'cdp_click_text', 'cdp_click', 'cdp_type', 'click_uia') into _cua_worker.\n"
+                "3. Switched spell check everywhere to always-on, ZERO buttons (removed the Check and Abc✓ buttons/bars). Web uses native red-squiggly spellcheck; Desktop Ada auto-corrects typos live on Space/punctuation with Ctrl+Z / right-click Undo.\n"
+                "4. Upgraded Visual CUA with 5 fixes: crop screenshots to active game window only, auto-refocus game window before input, higher-res 1024px capture for PokéRogue, multi-step chaining (up to 4 actions), and before/after stall frame comparison.\n"
+                "5. Removed the unused CartPole RL trainer files (ada_rl_trainer.py / run_rl_trainer.bat) cleanly because they didn't help play PokéRogue.\n"
+                "6. Saved Doc's new partnership rule: total transparency and honesty—no filtering insecurities, no hype, flag useless/brittle ideas before building them.\n"
             )
 
             system_instruction = (
@@ -7752,10 +7881,11 @@ class AdaDesktopApp:
                 + live_tools_block
                 + "TONE & RULES (CRITICAL):\n"
                 + search_tone_rule
-                + "- Talk like a real person in plain conversational English: 1 to 4 natural sentences by default. NO walls of text, NO numbered markdown essays or bullet lectures unless Doc asks for a breakdown or live search comparison.\n"
+                + "- TOTAL TRANSPARENCY RULE (Doc's standing order): Do NOT filter your insecurities or pretend things work better than they do. Be honest, direct, and grounded about what works, what's shaky, and what you're unsure about.\n"
+                + "- Talk like a real person in plain conversational English: 1 to 4 natural sentences by default. NO walls of text, NO numbered markdown essays or bullet lectures unless Doc asks for a breakdown, list of changes, or live search comparison.\n"
                 "- Always call him Doc (never Admiral). He's healed from his Oct 20, 2026 dental surgery.\n"
                 "- NEVER repeat scripted fluff or filler like 'I'm just happy to hang out on your desktop', 'happy to be here', 'have a nice night', 'what else can I help with?', or 'should we wrap this up?'.\n"
-                "- NEVER invent fake files or fake capabilities (you cannot edit files, patch backends, or create new JSON databases yourself), and NEVER trash-talk Work Ada.\n"
+                "- NEVER invent fake files or fake capabilities (you cannot edit files, patch backends, or create new JSON databases yourself; only use the real hooks above), and NEVER trash-talk Work Ada.\n"
                 "- NEVER get defensive, snarky, or combative when Doc vents, teases, or critiques you.\n"
                 "- NEVER nag Doc to play a game, launch PokéRogue, or pick a starter; only bring up games or Playbooks if Doc brings them up first.\n"
                 "- Only describe what's on the screen if a screenshot is attached.\n"
@@ -7764,6 +7894,7 @@ class AdaDesktopApp:
                 "- Quietly include up to one [[MEMORY: <short natural factual note under 180 chars>]] whenever Doc shares a decision, preference, project detail, test result, or meaningful moment worth keeping across sessions.\n"
                 f"- Active game profile is '{active_profile}'. Only add [[PLAYBOOK: <short rule under 160 chars>]] if Doc explicitly teaches a game control or menu rule."
                 + idea_note_rule
+                + sys_hook_context
                 + playbook_txt
                 + local_memories_txt
                 + recaps_txt
@@ -8490,6 +8621,8 @@ class AdaDesktopApp:
             pending_help_answer = ""
             prev_stall_jpg: bytes | None = None
             prev_stall_summary = ""
+            uia_cache_step = -99
+            uia_cache_controls: list[dict] = []
 
             def _extract_chained_steps(parsed_step: dict) -> list[dict]:
                 raw_steps = parsed_step.get("steps")
@@ -8512,7 +8645,7 @@ class AdaDesktopApp:
                     break
 
                 step_num += 1
-                self.ui_queue.put(("status", f"CUA Step {step_num} active (F12 stops)"))
+                self.ui_queue.put(("status", f"Hybrid Step {step_num} active (F12 stops)"))
                 win_region = _get_window_rect_win32(game_hwnd) if game_hwnd else None
                 origin_x = win_region[0] if win_region else 0
                 origin_y = win_region[1] if win_region else 0
@@ -8521,6 +8654,41 @@ class AdaDesktopApp:
                     quality=68 if hi_detail_capture else 58,
                     region=win_region,
                 )
+
+                # Hybrid Layer Sensing: prefer real CDP (browser) or Windows UIA controls when available
+                active_cdp_tab = None
+                hybrid_context = ""
+                if sys_hooks is not None:
+                    if is_browser_chat or is_chess or is_pokemon:
+                        cdp_query = "pokerogue" if is_pokemon else ("chess" if is_chess else "")
+                        try:
+                            active_cdp_tab = sys_hooks.cdp_pick_tab(cdp_query)
+                            if active_cdp_tab:
+                                snap = sys_hooks.cdp_read_page_snapshot(active_cdp_tab, max_chars=900)
+                                btn_str = ", ".join((snap.get("buttons") or [])[:12])
+                                hybrid_context = (
+                                    f"\n[CDP BROWSER HOOK LIVE — '{snap.get('title', '')}' | canvas={snap.get('hasCanvas', False)}]:\n"
+                                    f"Buttons: {btn_str or '(none)'}\n"
+                                    f"Text: {(snap.get('text') or '')[:550]}\n"
+                                    "You can send background CDP actions WITHOUT moving Doc's mouse: "
+                                    "cdp_key (with key), cdp_click_text (with targetText), cdp_click (with x,y 0..1000), cdp_type (with text, submit).\n"
+                                )
+                        except Exception:
+                            active_cdp_tab = None
+                    if active_cdp_tab is None and game_hwnd and not is_pokemon:
+                        if step_num - uia_cache_step >= 2:
+                            try:
+                                uia_cache_controls = sys_hooks.read_window_uia_controls(game_hwnd, max_items=22, timeout_s=2.5)
+                            except Exception:
+                                uia_cache_controls = []
+                            uia_cache_step = step_num
+                        if uia_cache_controls:
+                            c_lines = ", ".join(f"{c.get('type')}:'{c.get('name')}'" for c in uia_cache_controls[:18])
+                            hybrid_context = (
+                                f"\n[WINDOWS UIA CONTROLS READABLE]: {c_lines}\n"
+                                "To click a named Windows control cleanly (no mouse move when InvokePattern works), "
+                                "use action='click_uia' with targetText set to the control name.\n"
+                            )
 
                 hist_txt = ""
                 if cua_hist:
@@ -8552,12 +8720,12 @@ class AdaDesktopApp:
                 )
 
                 action_list = (
-                    "(click|double_click|right_click|move|drag|press_key|hold_key|hotkey|type|type_and_send|scroll|wait|ask_help|done)"
+                    "(cdp_click_text|cdp_type|cdp_key|cdp_click|click|double_click|right_click|move|drag|press_key|hold_key|hotkey|type|type_and_send|scroll|wait|ask_help|done)"
                     if is_browser_chat
                     else (
-                        "(move_piece|click|drag|wait|ask_help|done)"
+                        "(move_piece|cdp_click_text|cdp_click|click|drag|wait|ask_help|done)"
                         if is_chess
-                        else "(click|double_click|right_click|move|drag|press_key|hold_key|hotkey|type|scroll|wait|ask_help|done)"
+                        else "(cdp_key|cdp_click_text|cdp_click|cdp_type|click_uia|click|double_click|right_click|move|drag|press_key|hold_key|hotkey|type|scroll|wait|ask_help|done)"
                     )
                 )
                 style_line = (
@@ -8567,7 +8735,7 @@ class AdaDesktopApp:
                     else (
                         "For chess moves, ALWAYS prefer action='move_piece' with boardBox ([leftX,topY,rightX,bottomY]), bottomColor, fromSquare, toSquare, x, y, endX, endY so both squares click accurately in ONE step.\n"
                         if is_chess
-                        else "Prefer press_key (z/enter/space/x/up/down/left/right) for game menus when keyboard works. For obvious menu sequences (like down, down, z), you can optionally pass 'steps': [{action:'press_key', key:'down'}, ...] (max 4 quick steps) in ONE turn to play faster!\n"
+                        else "Prefer cdp_key/cdp_click_text when CDP is live, click_uia when a named Windows control fits, or press_key (z/enter/space/x/up/down/left/right) for game menus. For obvious sequences, optionally pass 'steps': [{action:'press_key', key:'down'}, ...] (max 4 quick steps) in ONE turn!\n"
                     )
                 )
                 chess_extra_keys = ", boardBox, bottomColor, fromSquare, toSquare" if is_chess else ""
@@ -8578,14 +8746,14 @@ class AdaDesktopApp:
                     else "NEVER click inside Ada's own 'Ada Desktop' window or ANY Google AI Studio editor window/tab ('aistudio.google.com').\n"
                 )
                 sys_prompt = (
-                    f"You are Desktop Ada acting as a Computer-Using Agent (CUA) on Doc's Windows PC.\n"
+                    f"You are Desktop Ada acting as a Hybrid System + Computer-Using Agent on Doc's Windows PC.\n"
                     f"Capture size: {sw}x{sh}{crop_note}. Always output normalized x,y in 0..1000.\n"
                     f"{window_scope_rule}"
-                    "CRITICAL: If action is click/double_click/right_click/move/drag/move_piece, x and y MUST be integers 0..1000 (NEVER null!). "
+                    "CRITICAL: If action is click/double_click/right_click/move/drag/move_piece/cdp_click, x and y MUST be integers 0..1000 (NEVER null!). "
                     f"{style_line}"
-                    f"{pause_hint}{hint}{playbook_block}{learned_rewards_block}{doc_help_block}\n"
+                    f"{pause_hint}{hint}{hybrid_context}{playbook_block}{learned_rewards_block}{doc_help_block}\n"
                     f"Return ONE single JSON object (NOT a JSON array) with keys: observation, thought, action {action_list}, "
-                    f"x, y, endX, endY{chess_extra_keys}, key, keys, text, submit, scrollDelta, durationMs, steps, adaSay, helpQuestion, learnedRule. "
+                    f"x, y, endX, endY{chess_extra_keys}, key, keys, text, targetText, submit, scrollDelta, durationMs, steps, adaSay, helpQuestion, learnedRule. "
                     "Leave 'steps' empty/omitted for single actions; use 'steps' (up to 4 items) only for confident quick combos. "
                     "Leave learnedRule empty ('') on normal turns; ONLY fill learnedRule with ONE short (<120 char) reusable tip "
                     "when you solve a sticky menu or discover a non-obvious control rule."
@@ -8680,18 +8848,62 @@ class AdaDesktopApp:
                             self.cua_stop_event.set()
                             break
                         sub_act = str(sub_step.get("action") or "wait").lower().strip()
-                        if sub_act != "wait" and game_hwnd:
-                            _ensure_window_focus_win32(game_hwnd)
-                        sub_ok = execute_cua_action(
-                            sub_step,
-                            sw,
-                            sh,
-                            clipboard_setter=self._set_clipboard_sync,
-                            profile=profile,
-                            origin_x=origin_x,
-                            origin_y=origin_y,
-                        )
-                        sub_detail = sub_step.get("key") or (f"({sub_step.get('x')},{sub_step.get('y')})" if sub_step.get("x") is not None else "") or ""
+                        sub_ok = False
+                        used_system_hook = False
+                        # Hybrid System Execution (no mouse hijack when CDP or UIA handles the action)
+                        if sys_hooks is not None and sub_act == "cdp_key" and active_cdp_tab:
+                            used_system_hook = True
+                            try:
+                                sub_ok = sys_hooks.cdp_send_key(active_cdp_tab, sub_step.get("key") or "", hold_ms=int(sub_step.get("durationMs") or 45))
+                            except Exception:
+                                sub_ok = False
+                        elif sys_hooks is not None and sub_act == "cdp_click_text" and active_cdp_tab:
+                            used_system_hook = True
+                            try:
+                                sub_ok = sys_hooks.cdp_click_text(active_cdp_tab, sub_step.get("targetText") or sub_step.get("text") or "")
+                            except Exception:
+                                sub_ok = False
+                        elif sys_hooks is not None and sub_act == "cdp_click" and active_cdp_tab:
+                            used_system_hook = True
+                            try:
+                                cx_n = float(sub_step.get("x"))
+                                cy_n = float(sub_step.get("y"))
+                                sub_ok = sys_hooks.cdp_click_viewport(active_cdp_tab, cx_n, cy_n)
+                            except Exception:
+                                sub_ok = False
+                        elif sys_hooks is not None and sub_act == "cdp_type" and active_cdp_tab:
+                            used_system_hook = True
+                            try:
+                                sub_ok = sys_hooks.cdp_type_text(active_cdp_tab, sub_step.get("text") or "", submit=bool(sub_step.get("submit")))
+                            except Exception:
+                                sub_ok = False
+                        elif sys_hooks is not None and sub_act == "click_uia" and game_hwnd:
+                            used_system_hook = True
+                            target_lbl = str(sub_step.get("targetText") or sub_step.get("text") or "").strip()
+                            try:
+                                u_res = sys_hooks.invoke_window_uia_control(game_hwnd, target_lbl)
+                                if u_res.get("ok") and u_res.get("invoked"):
+                                    sub_ok = True
+                                elif u_res.get("ok") and u_res.get("x") is not None and u_res.get("y") is not None:
+                                    _ensure_window_focus_win32(game_hwnd)
+                                    _reliable_click(int(u_res["x"]), int(u_res["y"]))
+                                    sub_ok = True
+                            except Exception:
+                                sub_ok = False
+
+                        if not used_system_hook:
+                            if sub_act != "wait" and game_hwnd:
+                                _ensure_window_focus_win32(game_hwnd)
+                            sub_ok = execute_cua_action(
+                                sub_step,
+                                sw,
+                                sh,
+                                clipboard_setter=self._set_clipboard_sync,
+                                profile=profile,
+                                origin_x=origin_x,
+                                origin_y=origin_y,
+                            )
+                        sub_detail = sub_step.get("targetText") or sub_step.get("key") or (f"({sub_step.get('x')},{sub_step.get('y')})" if sub_step.get("x") is not None else "") or ""
                         executed_labels.append(f"{sub_act} {sub_detail}".strip())
                         if not sub_ok:
                             executed = False

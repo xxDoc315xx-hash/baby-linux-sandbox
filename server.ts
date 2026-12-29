@@ -2336,6 +2336,7 @@ app.get("/api/desktop-ada/download", async (_req, res) => {
     const baseDir = path.resolve(process.cwd(), "ada_cua_windows");
     const allowedFiles = [
       "ada_desktop.py",
+      "ada_system_hooks.py",
       "chess_engine.py",
       "ada_desktop.ico",
       "run_ada_desktop.bat",

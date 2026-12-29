@@ -50,7 +50,20 @@
       "name": "Always-On Spell Check (Web + Desktop Ada)",
       "status": "active",
       "summary": "Zero-button, always-on spell check everywhere. Web app turns on native browser red-squiggly spellcheck across every standard input/textarea on every tab. Desktop Ada auto-corrects common typos live as Doc types (Space/punctuation) across all 6 text inputs, with Ctrl+Z / right-click Undo."
+    },
+    {
+      "id": "hybrid_system_hooks",
+      "name": "Hybrid System Layer (Win32 + UIA + Chrome/Edge CDP)",
+      "status": "active",
+      "summary": "Zero-dependency ada_system_hooks.py gives Desktop Ada direct OS and browser control without hijacking the mouse: Win32 windows/focus/clipboard/safe app launch, read-only Windows UIA control scanner + InvokePattern clicker, and localhost-only (127.0.0.1:9222) Chrome/Edge CDP background tab control, falling back seamlessly to Visual CUA v2 for game canvases."
     }
+  ],
+  "latestChanges": [
+    "Dec 29, 2026: Added Hybrid System Layer (ada_system_hooks.py) — Win32 windows/focus/clipboard/safe app launch, Windows UIA control reader & InvokePattern clicker, and localhost Chrome/Edge CDP background tab control wired into both chat commands and _cua_worker.",
+    "Dec 29, 2026: Switched spell check everywhere to always-on with ZERO buttons (web native red-squiggly spellcheck + Desktop Ada live Space/punctuation auto-correct with Ctrl+Z / right-click Undo).",
+    "Dec 29, 2026: Upgraded Visual CUA with 5 improvements: active-window cropping, auto-refocus before input, 1024px HD PokéRogue capture, multi-step chaining (up to 4), and before/after stall comparison.",
+    "Dec 29, 2026: Removed unused CartPole RL trainer files (ada_rl_trainer.py / run_rl_trainer.bat).",
+    "Dec 29, 2026: Established Doc's total transparency rule (no filtering insecurities, honest tradeoff callouts before building)."
   ],
   "notes": [
     "Always call him Doc (never Admiral).",
