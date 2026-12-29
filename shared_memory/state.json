@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-29T16:25:00.000Z",
+  "relayOpenRoomActive": false,
+  "gamesLounge": {
+    "count": 7,
+    "games": [
+      "Frontier Defense",
+      "Chess vs. Ada",
+      "Texas Hold'em",
+      "Cozy Blackjack",
+      "Four-in-a-Row",
+      "Tic-Tac-Toe",
+      "Fish Hunt"
+    ]
+  },
+  "activeTools": [
+    {
+      "id": "desktop_web_search",
+      "name": "Desktop Ada Web Search ('find')",
+      "status": "active",
+      "summary": "Gated behind leading keyword 'find'. Uses Gemini Google Search grounding with DuckDuckGo fallback, reads top 2 pages, attaches clickable Sources links, and caches results locally in SQLite."
+    },
+    {
+      "id": "ada_relay_links_media",
+      "name": "Ada Relay Links & Image Previews",
+      "status": "active",
+      "summary": "POST /api/ada-council/post supports clickable Markdown links, bare URLs, link cards (max 5), and URL-only image previews (max 4). Open Room stays OFF unless Doc turns it on."
+    },
+    {
+      "id": "idea_notes_handoff",
+      "name": "Idea Notes Handoff ('make a note' -> 'read notes')",
+      "status": "active",
+      "summary": "Desktop Ada saves structured notes to Firestore (sanctuary-memories/ada-idea-notes) only when HTTP 200 succeeds. Server archives all notes in shared_memory/idea_notes.json and /api/idea-notes/current reads only the latest open note."
+    },
+    {
+      "id": "desktop_cua_loop",
+      "name": "Windows CUA Vision-to-Action Loop",
+      "status": "active",
+      "summary": "Built in ada_cua_windows/ada_desktop.py (_cua_worker) and ada_cua.py. Screenshot capture -> Gemini vision JSON action -> DirectInput clicks/keys, chess move_piece, browser type_and_send, Playbook tips, pause-and-ask-help, F12 emergency stop."
+    },
+    {
+      "id": "desktop_sqlite_memory",
+      "name": "Desktop Ada SQLite FTS5 Memory, Daily Recaps & Search Cache",
+      "status": "active",
+      "summary": "Fast stdlib SQLite FTS5 index (AdaData/memory_index.sqlite3) for chat history, archived chats, cached 'find' web search results, automatic per-day recaps, and on-demand date recall (yesterday / last night / today)."
+    }
+  ],
+  "notes": [
+    "Always call him Doc (never Admiral).",
+    "Zero extra buttons, zero extra tabs, zero background polling unless Doc asks.",
+    "Never fake saves, transfers, links, or capabilities."
+  ]
+}

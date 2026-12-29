@@ -2055,6 +2055,37 @@ app.delete("/api/idea-notes/:id", async (req, res) => {
   }
 });
 
+const BUNDLE_STATE_FILE = path.join(process.cwd(), "shared_memory", "state.json");
+
+app.get("/api/state", (_req, res) => {
+  try {
+    let stateData: Record<string, any> = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      relayOpenRoomActive: relaySession.active,
+      gamesLounge: { count: 7, games: [] },
+      activeTools: [],
+      notes: [],
+    };
+    if (fs.existsSync(BUNDLE_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(BUNDLE_STATE_FILE, "utf-8"));
+      if (parsed && typeof parsed === "object") {
+        stateData = { ...stateData, ...parsed };
+      }
+    }
+    const archive = readIdeaNotesArchive();
+    return res.json({
+      success: true,
+      ...stateData,
+      relayOpenRoomActive: relaySession.active,
+      ideaNotesArchivedCount: archive.notes.length,
+    });
+  } catch (err: any) {
+    console.error("GET /api/state error:", err);
+    return res.status(500).json({ success: false, error: "Failed to read workspace state" });
+  }
+});
+
 app.post("/api/ada-council/clear", async (_req, res) => {
   try {
     lastCouncilDesktopPingMs = 0;

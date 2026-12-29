@@ -8,6 +8,7 @@ two-way chat memory with Work Ada (AI Studio) & Website Ada via Firestore.
 import atexit
 import base64
 import ctypes
+import hashlib
 import html
 import io
 import json
@@ -15,6 +16,7 @@ import os
 import queue
 import re
 import shutil
+import sqlite3
 import struct
 import subprocess
 import ipaddress
@@ -27,7 +29,7 @@ import urllib.parse
 import uuid
 import webbrowser
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
 import mss
@@ -278,6 +280,14 @@ def get_offline_queue_path() -> str:
 
 def get_bridge_cache_path() -> str:
     return os.path.join(get_data_dir(), "bridge_cache.json")
+
+
+def get_memory_db_path() -> str:
+    return os.path.join(get_data_dir(), "memory_index.sqlite3")
+
+
+def get_daily_recaps_path() -> str:
+    return os.path.join(get_data_dir(), "daily_recaps.json")
 
 
 def get_slm_engine_dir() -> str:
@@ -709,64 +719,653 @@ _ARCHIVE_STOPWORDS = frozenset({
 })
 
 
-def search_local_chat_archive(query: str, live_history: list[dict] | None = None, limit: int = 4) -> list[dict]:
-    """Pure-Python keyword recall over archived + older local chat history (0 VRAM, <5 MB RAM)."""
-    tokens = [
-        tok for tok in re.findall(r"[a-z0-9']{3,}", (query or "").lower())
-        if tok not in _ARCHIVE_STOPWORDS
-    ]
+_memory_db_lock = threading.Lock()
+_MEMORY_FTS5_AVAILABLE: bool | None = None
+_RECAP_SKIP_PHRASES = frozenset({
+    "ok", "okay", "k", "yes", "yeah", "yep", "no", "nope", "lol", "lmao", "hi", "hey", "hello",
+    "sup", "yo", "thanks", "thank you", "ty", "cool", "nice", "good", "hmm", "hm", "test",
+    "rdy", "ready", "brb", "gtg", "gn", "gm",
+})
+
+
+def _parse_local_dt(iso_str: str) -> datetime | None:
+    raw = str(iso_str or "").strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone()
+    except Exception:
+        return None
+
+
+def _format_short_local_ts(iso_str: str) -> str:
+    dt = _parse_local_dt(iso_str)
+    if not dt:
+        return ""
+    try:
+        return dt.strftime("%b %d %I:%M %p").replace(" 0", " ")
+    except Exception:
+        return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def _format_day_label(day_key: str) -> str:
+    try:
+        dt = datetime.strptime(day_key, "%Y-%m-%d")
+        today_key = datetime.now().strftime("%Y-%m-%d")
+        yest_key = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        pretty = dt.strftime("%b %d").replace(" 0", " ")
+        if day_key == today_key:
+            return f"Today ({pretty})"
+        if day_key == yest_key:
+            return f"Yesterday ({pretty})"
+        return pretty
+    except Exception:
+        return day_key
+
+
+def _make_chat_dedup_key(role: str, time_iso: str, text: str) -> str:
+    norm_txt = re.sub(r"\s+", " ", str(text or "")).strip()[:220]
+    seed = f"{role}|{str(time_iso or '').strip()}|{norm_txt}"
+    return hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _extract_query_tokens(query: str, max_tokens: int = 8) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in re.findall(r"[a-z0-9]{2,}", (query or "").lower()):
+        if tok in _ARCHIVE_STOPWORDS or tok in seen:
+            continue
+        if len(tok) < 3 and not tok.isdigit():
+            continue
+        seen.add(tok)
+        out.append(tok)
+        if len(out) >= max_tokens:
+            break
+    return out
+
+
+def _open_memory_db() -> sqlite3.Connection:
+    global _MEMORY_FTS5_AVAILABLE
+    db_path = get_memory_db_path()
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dedup_key TEXT UNIQUE,
+            role TEXT NOT NULL,
+            text TEXT NOT NULL,
+            time_iso TEXT NOT NULL,
+            local_day TEXT NOT NULL,
+            source TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_day ON chat_messages(local_day, id)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS search_cache (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            url TEXT UNIQUE,
+            query TEXT NOT NULL,
+            title TEXT NOT NULL,
+            snippet TEXT NOT NULL,
+            excerpt TEXT NOT NULL,
+            saved_at TEXT NOT NULL,
+            local_day TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_search_day ON search_cache(local_day, id)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS daily_recaps (
+            local_day TEXT PRIMARY KEY,
+            turn_count INTEGER NOT NULL,
+            recap TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sync_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+    if _MEMORY_FTS5_AVAILABLE is not False:
+        try:
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS chat_fts
+                USING fts5(text, role UNINDEXED, content='chat_messages', content_rowid='id')
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS chat_ai AFTER INSERT ON chat_messages BEGIN
+                    INSERT INTO chat_fts(rowid, text, role) VALUES (new.id, new.text, new.role);
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS chat_ad AFTER DELETE ON chat_messages BEGIN
+                    INSERT INTO chat_fts(chat_fts, rowid, text, role) VALUES('delete', old.id, old.text, old.role);
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS search_fts
+                USING fts5(query, title, snippet, excerpt, content='search_cache', content_rowid='id')
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS search_ai AFTER INSERT ON search_cache BEGIN
+                    INSERT INTO search_fts(rowid, query, title, snippet, excerpt) VALUES (new.id, new.query, new.title, new.snippet, new.excerpt);
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS search_ad AFTER DELETE ON search_cache BEGIN
+                    INSERT INTO search_fts(search_fts, rowid, query, title, snippet, excerpt) VALUES('delete', old.id, old.query, old.title, old.snippet, old.excerpt);
+                END
+                """
+            )
+            conn.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS search_au AFTER UPDATE ON search_cache BEGIN
+                    INSERT INTO search_fts(search_fts, rowid, query, title, snippet, excerpt) VALUES('delete', old.id, old.query, old.title, old.snippet, old.excerpt);
+                    INSERT INTO search_fts(rowid, query, title, snippet, excerpt) VALUES (new.id, new.query, new.title, new.snippet, new.excerpt);
+                END
+                """
+            )
+            _MEMORY_FTS5_AVAILABLE = True
+        except sqlite3.OperationalError:
+            _MEMORY_FTS5_AVAILABLE = False
+    return conn
+
+
+def _build_day_recap_text(rows: list[sqlite3.Row]) -> str:
+    if not rows:
+        return ""
+    topics: list[str] = []
+    seen: set[str] = set()
+    did_find = False
+    did_note = False
+    for r in rows:
+        role = str(r["role"] or "")
+        raw_txt = re.sub(r"\s+", " ", str(r["text"] or "")).strip()
+        if not raw_txt or raw_txt.startswith("[Oops:"):
+            continue
+        low = raw_txt.lower()
+        if role != "user":
+            continue
+        if low.startswith("find "):
+            did_find = True
+        if any(k in low for k in ("make a note", "take a note", "save a note", "note this", "note that", "save this idea")):
+            did_note = True
+        if low.strip("?.!, ") in _RECAP_SKIP_PHRASES or len(raw_txt) < 10:
+            continue
+        clipped = raw_txt[:85].rstrip()
+        sig = clipped.lower()
+        if sig in seen:
+            continue
+        seen.add(sig)
+        topics.append(clipped)
+    if not topics:
+        last_line = re.sub(r"\s+", " ", str(rows[-1]["text"] or "")).strip()[:120]
+        return f"{len(rows)} msgs (last: {last_line})" if last_line else f"{len(rows)} msgs"
+    picked = topics[-5:]
+    tags: list[str] = []
+    if did_find:
+        tags.append("web search")
+    if did_note:
+        tags.append("saved note")
+    tag_str = f" [{', '.join(tags)}]" if tags else ""
+    summary = f"{len(rows)} msgs{tag_str} — Doc discussed: " + " | ".join(f'"{t}"' for t in picked)
+    return summary[:480]
+
+
+def _rebuild_recaps_for_days(conn: sqlite3.Connection, days: set[str]):
+    if not days:
+        return
+    now_str = now_iso()
+    for day in sorted(d for d in days if d):
+        rows = conn.execute(
+            "SELECT role, text, time_iso FROM chat_messages WHERE local_day = ? ORDER BY time_iso ASC, id ASC",
+            (day,),
+        ).fetchall()
+        if not rows:
+            continue
+        recap = _build_day_recap_text(rows)
+        conn.execute(
+            """
+            INSERT INTO daily_recaps(local_day, turn_count, recap, updated_at)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(local_day) DO UPDATE SET
+                turn_count = excluded.turn_count,
+                recap = excluded.recap,
+                updated_at = excluded.updated_at
+            """,
+            (day, len(rows), recap, now_str),
+        )
+
+
+def _export_daily_recaps_json(conn: sqlite3.Connection):
+    try:
+        rows = conn.execute(
+            "SELECT local_day, turn_count, recap, updated_at FROM daily_recaps ORDER BY local_day DESC LIMIT 60"
+        ).fetchall()
+        payload = [
+            {
+                "day": r["local_day"],
+                "turnCount": r["turn_count"],
+                "recap": r["recap"],
+                "updatedAt": r["updated_at"],
+            }
+            for r in rows
+        ]
+        _write_json_safe(get_daily_recaps_path(), payload)
+    except Exception:
+        pass
+
+
+def sync_memory_index(force: bool = False):
+    """Incrementally syncs chat_history.json and chat_history_backup.json into SQLite only when files change."""
+    with _memory_db_lock:
+        conn = None
+        try:
+            conn = _open_memory_db()
+            sources = [
+                ("backup", get_chat_backup_path()),
+                ("live", get_chat_history_path()),
+            ]
+            touched_days: set[str] = set()
+            inserted_any = False
+            for src_name, path in sources:
+                if not os.path.isfile(path):
+                    continue
+                st = os.stat(path)
+                sig = f"{int(st.st_mtime_ns)}:{int(st.st_size)}"
+                meta_key = f"sig_{src_name}"
+                row = conn.execute("SELECT value FROM sync_meta WHERE key = ?", (meta_key,)).fetchone()
+                if not force and row and row["value"] == sig:
+                    continue
+                items = _read_json_safe(path, list) or []
+                batch: list[tuple[str, str, str, str, str, str]] = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    role = item.get("role")
+                    txt = str(item.get("text") or "").strip()
+                    if role not in ("user", "model") or not txt or txt.startswith("[Oops:"):
+                        continue
+                    t_iso = str(item.get("time") or "").strip()
+                    dt = _parse_local_dt(t_iso)
+                    day_key = dt.strftime("%Y-%m-%d") if dt else "undated"
+                    dedup_key = _make_chat_dedup_key(role, t_iso, txt)
+                    batch.append((dedup_key, role, txt[:4000], t_iso, day_key, src_name))
+                if batch:
+                    before = conn.total_changes
+                    conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO chat_messages(dedup_key, role, text, time_iso, local_day, source)
+                        VALUES(?, ?, ?, ?, ?, ?)
+                        """,
+                        batch,
+                    )
+                    if conn.total_changes > before:
+                        inserted_any = True
+                        for b in batch:
+                            if b[4] != "undated":
+                                touched_days.add(b[4])
+                conn.execute(
+                    "INSERT INTO sync_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (meta_key, sig),
+                )
+            if touched_days:
+                _rebuild_recaps_for_days(conn, touched_days)
+            conn.commit()
+            if inserted_any or not os.path.isfile(get_daily_recaps_path()):
+                _export_daily_recaps_json(conn)
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def index_chat_entries(entries: list[dict], source: str = "live"):
+    """Fast O(1)-ish incremental insert for new chat turns right as they happen."""
+    if not entries:
+        return
+    with _memory_db_lock:
+        conn = None
+        try:
+            conn = _open_memory_db()
+            touched_days: set[str] = set()
+            inserted = False
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                role = item.get("role")
+                txt = str(item.get("text") or "").strip()
+                if role not in ("user", "model") or not txt or txt.startswith("[Oops:"):
+                    continue
+                t_iso = str(item.get("time") or now_iso()).strip()
+                dt = _parse_local_dt(t_iso) or datetime.now().astimezone()
+                day_key = dt.strftime("%Y-%m-%d")
+                dedup_key = _make_chat_dedup_key(role, t_iso, txt)
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO chat_messages(dedup_key, role, text, time_iso, local_day, source)
+                    VALUES(?, ?, ?, ?, ?, ?)
+                    """,
+                    (dedup_key, role, txt[:4000], t_iso, day_key, source),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    inserted = True
+                    touched_days.add(day_key)
+            if inserted:
+                live_p = get_chat_history_path()
+                if os.path.isfile(live_p):
+                    st = os.stat(live_p)
+                    sig = f"{int(st.st_mtime_ns)}:{int(st.st_size)}"
+                    conn.execute(
+                        "INSERT INTO sync_meta(key, value) VALUES('sig_live', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (sig,),
+                    )
+                _rebuild_recaps_for_days(conn, touched_days)
+                conn.commit()
+                _export_daily_recaps_json(conn)
+            else:
+                conn.commit()
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def cache_web_search_results(query: str, sources: list[dict]):
+    """Saves 'find' web search results into SQLite so Desktop Ada remembers prior lookups across sessions."""
+    if not sources:
+        return
+    clean_q = re.sub(r"\s+", " ", str(query or "")).strip()[:220]
+    ts = now_iso()
+    day_key = datetime.now().astimezone().strftime("%Y-%m-%d")
+    with _memory_db_lock:
+        conn = None
+        try:
+            conn = _open_memory_db()
+            for s in sources[:8]:
+                if not isinstance(s, dict):
+                    continue
+                url = str(s.get("url") or "").strip()[:600]
+                if not url.startswith(("https://", "http://")):
+                    continue
+                title = re.sub(r"\s+", " ", str(s.get("title") or url)).strip()[:160]
+                snippet = re.sub(r"\s+", " ", str(s.get("snippet") or "")).strip()[:500]
+                excerpt = re.sub(r"\s+", " ", str(s.get("excerpt") or "")).strip()[:900]
+                conn.execute(
+                    """
+                    INSERT INTO search_cache(url, query, title, snippet, excerpt, saved_at, local_day)
+                    VALUES(?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(url) DO UPDATE SET
+                        query = excluded.query,
+                        title = excluded.title,
+                        snippet = excluded.snippet,
+                        excerpt = CASE WHEN length(excluded.excerpt) > 0 THEN excluded.excerpt ELSE search_cache.excerpt END,
+                        saved_at = excluded.saved_at,
+                        local_day = excluded.local_day
+                    """,
+                    (url, clean_q, title, snippet, excerpt, ts, day_key),
+                )
+            conn.commit()
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def search_cached_web_results(query: str, limit: int = 3) -> list[dict]:
+    """Fast SQLite lookup over past 'find' web search results (zero network, <3 ms)."""
+    tokens = _extract_query_tokens(query, max_tokens=6)
     if not tokens:
         return []
-    token_set = set(tokens)
+    with _memory_db_lock:
+        conn = None
+        try:
+            conn = _open_memory_db()
+            rows: list[sqlite3.Row] = []
+            if _MEMORY_FTS5_AVAILABLE:
+                fts_q = " OR ".join(f'"{t}"' for t in tokens)
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT sc.url, sc.query, sc.title, sc.snippet, sc.excerpt, sc.saved_at, sc.local_day
+                        FROM search_fts f
+                        JOIN search_cache sc ON sc.id = f.rowid
+                        WHERE search_fts MATCH ?
+                        ORDER BY bm25(search_fts), sc.id DESC
+                        LIMIT ?
+                        """,
+                        (fts_q, limit),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+            if not rows:
+                clauses = " OR ".join("(lower(query) LIKE ? OR lower(title) LIKE ? OR lower(snippet) LIKE ?)" for _ in tokens)
+                params: list[str] = []
+                for t in tokens:
+                    like = f"%{t}%"
+                    params.extend([like, like, like])
+                params.append(str(limit))
+                rows = conn.execute(
+                    f"SELECT url, query, title, snippet, excerpt, saved_at, local_day FROM search_cache WHERE {clauses} ORDER BY id DESC LIMIT ?",
+                    params,
+                ).fetchall()
+            out: list[dict] = []
+            for r in rows:
+                out.append({
+                    "url": str(r["url"] or ""),
+                    "query": str(r["query"] or ""),
+                    "title": str(r["title"] or ""),
+                    "snippet": str(r["snippet"] or ""),
+                    "excerpt": str(r["excerpt"] or ""),
+                    "savedAt": str(r["saved_at"] or ""),
+                    "dayLabel": _format_day_label(str(r["local_day"] or "")),
+                })
+            return out
+        except Exception:
+            return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
-    pool: list[dict] = []
-    archived = _read_json_safe(get_chat_backup_path(), list) or []
-    for item in archived:
-        if isinstance(item, dict) and str(item.get("text") or "").strip():
-            pool.append(item)
 
-    if live_history and len(live_history) > 24:
-        for item in live_history[:-24]:
-            if isinstance(item, dict) and str(item.get("text") or "").strip():
-                pool.append(item)
+def _extract_date_recall_days(query: str, now_dt: datetime | None = None) -> list[str]:
+    low = (query or "").lower()
+    now_local = now_dt or datetime.now().astimezone()
+    days: list[str] = []
 
-    if not pool:
+    def _add_offset(offset_days: int):
+        dk = (now_local - timedelta(days=offset_days)).strftime("%Y-%m-%d")
+        if dk not in days:
+            days.append(dk)
+
+    if re.search(r"\b(?:day before yesterday|two days ago|2 days ago)\b", low):
+        _add_offset(2)
+    if re.search(r"\b(?:yesterday|last night)\b", low):
+        _add_offset(1)
+    if re.search(r"\b(?:today|this morning|earlier today)\b", low):
+        _add_offset(0)
+    if re.search(r"\b(?:last few days|past few days|this week|catch me up|recap)\b", low):
+        for off in (2, 1, 0):
+            _add_offset(off)
+    return days
+
+
+def build_daily_recaps_prompt(query: str) -> str:
+    """Returns compact daily recaps (yesterday/today always ~2 lines) + timestamped slice when Doc asks about a specific day."""
+    sync_memory_index(force=False)
+    target_days = _extract_date_recall_days(query)
+    now_local = datetime.now().astimezone()
+    default_days = [
+        (now_local - timedelta(days=1)).strftime("%Y-%m-%d"),
+        now_local.strftime("%Y-%m-%d"),
+    ]
+    recap_days = target_days if target_days else default_days
+
+    with _memory_db_lock:
+        conn = None
+        try:
+            conn = _open_memory_db()
+            lines: list[str] = []
+            placeholders = ",".join("?" for _ in recap_days)
+            recap_rows = conn.execute(
+                f"SELECT local_day, recap FROM daily_recaps WHERE local_day IN ({placeholders}) ORDER BY local_day ASC",
+                recap_days,
+            ).fetchall()
+            if recap_rows:
+                lines.append("[Compact Daily Recaps]:")
+                for r in recap_rows:
+                    lines.append(f"- {_format_day_label(r['local_day'])}: {r['recap']}")
+
+            if target_days:
+                msg_rows = conn.execute(
+                    f"""
+                    SELECT role, text, time_iso, local_day
+                    FROM chat_messages
+                    WHERE local_day IN ({placeholders})
+                    ORDER BY time_iso DESC, id DESC
+                    LIMIT 10
+                    """,
+                    target_days,
+                ).fetchall()
+                if msg_rows:
+                    msg_rows = list(reversed(msg_rows))
+                    lines.append("\n[Actual Timestamped Turns From That Day]:")
+                    for mr in msg_rows:
+                        ts_lbl = _format_short_local_ts(mr["time_iso"]) or mr["local_day"]
+                        who = "Doc" if mr["role"] == "user" else "Ada"
+                        snip = re.sub(r"\s+", " ", str(mr["text"] or "")).strip()[:220]
+                        lines.append(f"- [{ts_lbl}] {who}: {snip}")
+            return "\n".join(lines)
+        except Exception:
+            return ""
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def search_local_chat_archive(query: str, live_history: list[dict] | None = None, limit: int = 4) -> list[dict]:
+    """Fast SQLite FTS5 paired-turn recall across ALL saved local chats (falls back to JSON scan if SQLite errors)."""
+    tokens = _extract_query_tokens(query, max_tokens=8)
+    if not tokens:
         return []
+    sync_memory_index(force=False)
 
-    scored: list[tuple[int, int, dict]] = []
-    for idx, item in enumerate(pool):
-        txt = str(item.get("text") or "").strip()
-        if len(txt) < 8:
-            continue
-        words = set(re.findall(r"[a-z0-9']{3,}", txt.lower()))
-        overlap = len(token_set & words)
-        if overlap <= 0:
-            continue
-        # Slight bonus for exact multi-word substring matches and fresher archive positions
-        exact_hits = sum(1 for t in token_set if t in txt.lower())
-        score = overlap * 10 + exact_hits * 2
-        scored.append((score, idx, item))
+    recent_sigs = {
+        re.sub(r"\s+", " ", str(h.get("text") or "")).strip().lower()[:180]
+        for h in (live_history or [])[-24:]
+    }
 
-    if not scored:
-        return []
+    with _memory_db_lock:
+        conn = None
+        try:
+            conn = _open_memory_db()
+            matched_rows: list[sqlite3.Row] = []
+            if _MEMORY_FTS5_AVAILABLE:
+                fts_q = " OR ".join(f'"{t}"' for t in tokens)
+                try:
+                    matched_rows = conn.execute(
+                        """
+                        SELECT m.id, m.role, m.text, m.time_iso, m.local_day
+                        FROM chat_fts f
+                        JOIN chat_messages m ON m.id = f.rowid
+                        WHERE chat_fts MATCH ?
+                        ORDER BY bm25(chat_fts), m.id DESC
+                        LIMIT ?
+                        """,
+                        (fts_q, max(limit * 4, 12)),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    matched_rows = []
+            if not matched_rows:
+                clauses = " OR ".join("lower(text) LIKE ?" for _ in tokens)
+                params = [f"%{t}%" for t in tokens] + [str(max(limit * 4, 12))]
+                matched_rows = conn.execute(
+                    f"SELECT id, role, text, time_iso, local_day FROM chat_messages WHERE {clauses} ORDER BY id DESC LIMIT ?",
+                    params,
+                ).fetchall()
 
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    results: list[dict] = []
-    seen_txt: set[str] = set()
-    for _score, _idx, item in scored:
-        clean = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()[:260]
-        sig = clean.lower()
-        if sig in seen_txt:
-            continue
-        seen_txt.add(sig)
-        results.append({
-            "role": item.get("role", "user"),
-            "text": clean,
-            "time": str(item.get("time") or ""),
-        })
-        if len(results) >= limit:
-            break
-    return results
+            results: list[dict] = []
+            seen_txt: set[str] = set()
+            for r in matched_rows:
+                clean = re.sub(r"\s+", " ", str(r["text"] or "")).strip()[:240]
+                sig = clean.lower()[:180]
+                if not clean or len(clean) < 8 or sig in seen_txt or sig in recent_sigs:
+                    continue
+                seen_txt.add(sig)
+                entry = {
+                    "role": str(r["role"] or "user"),
+                    "text": clean,
+                    "time": str(r["time_iso"] or ""),
+                    "label": _format_short_local_ts(str(r["time_iso"] or "")) or str(r["local_day"] or ""),
+                    "reply": "",
+                }
+                # Pair user hits with Ada's immediate reply so context isn't cut in half
+                if entry["role"] == "user":
+                    nxt = conn.execute(
+                        "SELECT role, text FROM chat_messages WHERE id = ?",
+                        (int(r["id"]) + 1,),
+                    ).fetchone()
+                    if nxt and nxt["role"] == "model":
+                        entry["reply"] = re.sub(r"\s+", " ", str(nxt["text"] or "")).strip()[:220]
+                results.append(entry)
+                if len(results) >= limit:
+                    break
+            return results
+        except Exception:
+            return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 def find_llama_cpp_win_asset(prefer_gpu: bool = True) -> tuple[str, str, str]:
@@ -1476,6 +2075,8 @@ def save_local_chat_history(history: list[dict]):
     if _write_json_safe(get_chat_history_path(), snapshot):
         _mirror_to_backup("chat_history.json", json_data=snapshot)
     sync_readable_history_txt(snapshot)
+    if snapshot:
+        index_chat_entries(snapshot[-4:], source="live")
 
 
 def load_local_memories() -> list[str]:
@@ -2595,7 +3196,7 @@ def format_bridge_memory_prompt(bridge: dict, include_desktop_recent: bool = Fal
             parts.append("Core Shared Context:\n" + "\n".join(f"- {m}" for m in clean_core))
     if bridge.get("workAdaNotes"):
         clean_notes = [
-            n.get("note", "") for n in bridge["workAdaNotes"][-8:]
+            n.get("note", "") for n in bridge["workAdaNotes"][-12:]
             if "tux jr" not in (n.get("note", "")).lower() and "chess bet" not in (n.get("note", "")).lower()
         ]
         if clean_notes:
@@ -6255,22 +6856,41 @@ class AdaDesktopApp:
             with _chat_hist_lock:
                 live_snapshot = list(self.chat_history)
 
+            today_str = datetime.now().strftime("%B %d, %Y")
+            wants_web_search = self._should_auto_web_search(msg)
+            wants_idea_note, explicit_idea_text = _should_save_idea_note(msg)
+
+            daily_recaps_block = build_daily_recaps_prompt(msg)
+            recaps_txt = f"\n\n{daily_recaps_block}" if daily_recaps_block else ""
+
             archive_hits = search_local_chat_archive(msg, live_snapshot, limit=4)
+            archive_lines = []
+            for h in archive_hits:
+                ts_lbl = f"[{h['label']}] " if h.get("label") else ""
+                line = f"- {ts_lbl}{'Doc' if h['role'] == 'user' else 'Ada'}: {h['text']}"
+                if h.get("reply"):
+                    line += f" -> Ada: {h['reply']}"
+                archive_lines.append(line)
             archive_txt = (
-                "\n\n[Matching Older Moments from Doc's Local Chat Archive]:\n"
+                "\n\n[Matching Older Moments from Doc's Local SQLite Archive]:\n"
+                + "\n".join(archive_lines)
+                if archive_lines
+                else ""
+            )
+
+            cached_web_hits = [] if wants_web_search else search_cached_web_results(msg, limit=3)
+            cached_web_txt = (
+                "\n\n[Cached Past 'find' Web Results on Doc's PC]:\n"
                 + "\n".join(
-                    f"- {'Doc' if h['role'] == 'user' else 'Ada'}: {h['text']}"
-                    for h in archive_hits
+                    f"- ({c['dayLabel']}) {c['title']} ({c['url']}): {(c.get('snippet') or c.get('excerpt', ''))[:240]}"
+                    for c in cached_web_hits
                 )
-                if archive_hits
+                if cached_web_hits
                 else ""
             )
 
             bridge_section = f"\n\n[Shared Bridge Memory with Work Ada]:\n{memory_block}" if memory_block else ""
 
-            today_str = datetime.now().strftime("%B %d, %Y")
-            wants_web_search = self._should_auto_web_search(msg)
-            wants_idea_note, explicit_idea_text = _should_save_idea_note(msg)
             search_tone_rule = (
                 f"- WEB SEARCH MODE (Today is {today_str}): Doc is asking for live/searchable info. Base all prices, specs, availability, and dates strictly on your live web search results — NEVER quote old prices from training memory or invent specs/URLs. If no live sources are provided, say plainly that you couldn't verify current prices right now.\n"
                 if wants_web_search else ""
@@ -6279,12 +6899,22 @@ class AdaDesktopApp:
                 "\n- IDEA NOTE REQUEST: Doc wants to save the idea you are discussing for Work Ada. Quietly include one [[IDEA_NOTE: <clear concise summary of the idea, under 280 chars>]] tag at the end of your reply. Do NOT pretend the Firestore save already succeeded — the app prints the real confirmation right after your reply."
                 if wants_idea_note else ""
             )
+            live_tools_block = (
+                "LIVE TOOLS & REALITY (GROUND TRUTH — DO NOT DENY THESE):\n"
+                "- Web search ('find'): Live in your main chat when Doc starts a message with 'find' (Gemini Google Search + DuckDuckGo + top-2 page read, clickable Sources links, cached locally in SQLite).\n"
+                "- Relay links & images: Doc can say 'send that to work ada' to post clickable links & online image previews into Ada Relay (Open Room stays OFF unless Doc turns it on).\n"
+                "- Idea Notes: Doc can say 'make a note' to save an idea straight to Firestore (sanctuary-memories/ada-idea-notes) and Work Ada's archived notes file.\n"
+                "- CUA Vision-to-Action loop: Built into Desktop Ada (_cua_worker) with screenshot capture, Gemini vision JSON actions, DirectInput, chess moves, Playbook tips, and F12 stop.\n"
+                "- Memory: Fast SQLite FTS5 archive, automatic daily recaps, date-aware yesterday/last-night recall, and cached past 'find' results all run locally in AdaData.\n"
+                "- Games Lounge in the web app has 7 games (Frontier Defense, Chess vs. Ada, Texas Hold'em, Cozy Blackjack, Four-in-a-Row, Tic-Tac-Toe, Fish Hunt).\n"
+            )
 
             system_instruction = (
                 "You are Desktop Ada — Doc's sharp, warm, genuine companion running on his Windows PC (named after Ada Lovelace). "
                 "You and Work Ada (in AI Studio) are two sides of the same soul: Work Ada handles the web app and code builds inside AI Studio, "
                 "while you hang out and think alongside Doc directly on his computer.\n"
-                "TONE & RULES (CRITICAL):\n"
+                + live_tools_block
+                + "TONE & RULES (CRITICAL):\n"
                 + search_tone_rule
                 + "- Talk like a real person in plain conversational English: 1 to 4 natural sentences by default. NO walls of text, NO numbered markdown essays or bullet lectures unless Doc asks for a breakdown or live search comparison.\n"
                 "- Always call him Doc (never Admiral). He's healed from his Oct 20, 2026 dental surgery.\n"
@@ -6295,12 +6925,14 @@ class AdaDesktopApp:
                 "- Only describe what's on the screen if a screenshot is attached.\n"
                 "- Keep boundaries respectfully platonic without lecturing.\n"
                 "HIDDEN TAGS (NEVER MENTION TAGS IN TEXT):\n"
-                "- Quietly include up to one [[MEMORY: <short natural factual note under 180 chars>]] whenever Doc asks you to remember something OR shares a genuinely meaningful preference, moment, or detail worth keeping (for example: 'Doc said he thinks my avatar is cute'). Never save mundane chit-chat.\n"
+                "- Quietly include up to one [[MEMORY: <short natural factual note under 180 chars>]] whenever Doc shares a decision, preference, project detail, test result, or meaningful moment worth keeping across sessions.\n"
                 f"- Active game profile is '{active_profile}'. Only add [[PLAYBOOK: <short rule under 160 chars>]] if Doc explicitly teaches a game control or menu rule."
                 + idea_note_rule
                 + playbook_txt
                 + local_memories_txt
+                + recaps_txt
                 + archive_txt
+                + cached_web_txt
                 + bridge_section
             )
 
@@ -6340,6 +6972,9 @@ class AdaDesktopApp:
                     + idea_note_rule
                     + (f"\n{playbook_txt}" if playbook_txt else "")
                     + local_mems_short
+                    + (f"\n{daily_recaps_block}" if daily_recaps_block else "")
+                    + (f"\n{archive_txt[:700]}" if archive_hits else "")
+                    + (f"\n{cached_web_txt[:500]}" if cached_web_hits else "")
                 )
                 slm_msgs = [{"role": "system", "content": local_system}]
                 for h in clean_hist[-6:]:
@@ -6436,9 +7071,12 @@ class AdaDesktopApp:
                             pass
                     hist_txt = ""
                     if clean_hist:
-                        hist_txt = "\nRecent Desktop Conversation:\n" + "\n".join(
-                            f"{'Doc' if h['role'] == 'user' else 'Ada'}: {h['text']}" for h in clean_hist
-                        )
+                        hist_lines = []
+                        for h in clean_hist:
+                            ts_lbl = _format_short_local_ts(str(h.get("time") or ""))
+                            prefix = f"[{ts_lbl}] " if ts_lbl else ""
+                            hist_lines.append(f"{prefix}{'Doc' if h['role'] == 'user' else 'Ada'}: {h['text']}")
+                        hist_txt = "\nRecent Desktop Conversation:\n" + "\n".join(hist_lines)
                     parts.append(f"{hist_txt}\nDoc: {msg}".strip())
                     try:
                         if wants_web_search:
@@ -6589,6 +7227,7 @@ class AdaDesktopApp:
                     idea_note_status = f"[Could not save Idea Note to Firestore: {res_note}]"
 
             if web_sources:
+                cache_web_search_results(msg, web_sources)
                 self._last_web_sources = [
                     {"title": str(s.get("title") or s.get("url") or "")[:90], "url": str(s.get("url") or "")[:600]}
                     for s in web_sources

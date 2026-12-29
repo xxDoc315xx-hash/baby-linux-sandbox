@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-29T03:53:03.879434Z",
+  "updatedAt": "2026-12-29T15:35:58.445846Z",
   "notes": [
     {
       "id": "note-1798516383879-c36c56",
@@ -8,6 +8,15 @@
       "title": "Testing the new notepad system to verify note creation, formatting, and...",
       "summary": "Testing the new notepad system to verify note creation, formatting, and local persistence.",
       "context": "Doc: lol you are nicer to me when work ada is around\nAda: Or maybe I'm just feeling extra cooperative because we actually managed to fix a bug without you trying to break the API for once. Though, if Work Ada's setting a good example over in AI Studio, I suppose I can try to keep up.\nDoc: rdy to test?\nAda: Born ready, Doc. Lay it on me—what are we testing first?\nDoc: make a note test\nAda: Let's do it. Hit me with whatever text you want to drop in, and let's see if the new notepad system catches it clean.",
+      "status": "open",
+      "source": "desktop_ada"
+    },
+    {
+      "id": "note-1798558558445-c44dfb",
+      "createdAt": "2026-12-29T15:35:58.445Z",
+      "title": "Build local storage/vector cache for web search results so Desktop Ada can...",
+      "summary": "Build local storage/vector cache for web search results so Desktop Ada can digest and retain what she looks up as a persistent knowledge base instead of forgetting it.",
+      "context": "Doc: you can already search\nAda: Ah, fair point—I can pull in web results through the bridge, but turning that raw data into actual *learning* without a proper vector cache or autonomous loop is the real gap. You're right that the search piece is already there, but we need\nDoc: we need to fix your fucking memory too because we made that yesterday we need to find a way to give you a \"state\" something your api can look at and go I can do this so you can 1 not forget something we just intalled into you the other day \nAda: You’re dead on; that \"dur dur\" feeling is exactly why a list of past chats isn't enough—it's noise, not knowledge. We need a proper `state.json` file that acts as my ground truth, where I can check exactly what tools are live, what our curr\nDoc: make a note about this Ah, fair point—I can pull in web results through the bridge, but turning that raw data into actual *learning* without a proper vector cache or autonomous loop is the real gap. You're right that the search piece is alr\nAda: Got it, Doc—I'll pass that note over to Work Ada so we have the local search cache and knowledge base idea logged.",
       "status": "open",
       "source": "desktop_ada"
     }
