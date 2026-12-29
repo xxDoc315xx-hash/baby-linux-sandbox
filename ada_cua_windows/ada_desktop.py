@@ -7625,6 +7625,18 @@ class AdaDesktopApp:
         if low in ("system status", "hook status", "hooks status", "check hooks"):
             return sys_hooks.build_system_status_summary(), False
 
+        # Detect conversational follow-ups ("yes", "try again", "look again", "try and look") right after Ada talked about tabs/CDP
+        last_ada_low = ""
+        try:
+            with _chat_hist_lock:
+                for h in reversed(self.chat_history[-4:]):
+                    if h.get("role") == "model":
+                        last_ada_low = str(h.get("text") or "").lower()
+                        break
+        except Exception:
+            last_ada_low = ""
+        prev_was_cdp = any(k in last_ada_low for k in ("cdp", "tabs", "tab", "debug port", "cosmic creators", "read what's on", "browser hook"))
+
         if any(p in low for p in ("what windows are open", "list windows", "open windows", "show windows")):
             wins = sys_hooks.list_open_windows()
             if not wins:
@@ -7654,7 +7666,14 @@ class AdaDesktopApp:
                 return "Your clipboard is empty (or doesn't have plain text).", False
             return f"Clipboard text:\n{out[:1200]}", True
 
-        if any(p in low for p in ("what tabs are open", "list tabs", "browser tabs", "cdp tabs", "open tabs")):
+        wants_tab_list = any(
+            p in low for p in (
+                "what tabs are open", "list tabs", "browser tabs", "cdp tabs", "open tabs",
+                "see the other chrome tabs", "other chrome tabs", "check tabs", "show tabs",
+                "so you can see the web", "see the web now",
+            )
+        )
+        if wants_tab_list:
             tabs = sys_hooks.cdp_list_tabs()
             if not tabs:
                 return (
@@ -7662,28 +7681,48 @@ class AdaDesktopApp:
                     "To let me read/control browser tabs in the background without stealing your mouse, "
                     "start Chrome or Edge with: --remote-debugging-port=9222 --user-data-dir=<separate_folder>."
                 ), False
-            lines = [f"- {t['title'] or '(untitled)'} — {t['url']}" for t in tabs[:15]]
-            return "Open browser tabs (CDP live):\n" + "\n".join(lines), False
+            lines = [f"{i+1}. {t['title'] or '(untitled)'} — {t['url']}" for i, t in enumerate(tabs[:15])]
+            return f"Real CDP tabs on 127.0.0.1:9222 ({len(tabs)} total):\n" + "\n".join(lines), False
 
-        if any(p in low for p in ("read tab", "read my browser tab", "read browser tab", "what's on my browser tab", "whats on my browser tab", "what tab is open")):
-            tab = sys_hooks.cdp_pick_tab()
-            if not tab:
+        explicit_cdp_read = any(
+            p in low for p in (
+                "read tab", "read my browser tab", "read browser tab", "what's on my browser tab",
+                "whats on my browser tab", "what tab is open", "pull the cdp", "pull cdp",
+                "raw cdp", "check the tab", "read the tab", "read the page", "check the page",
+                "test the hook", "use the hook", "read it via cdp", "dump cdp",
+            )
+        )
+        followup_cdp_read = prev_was_cdp and low in (
+            "yes", "yeah", "yep", "sure", "ok", "okay", "do it", "try again",
+            "look again", "try and look", "try looking", "check again", "pull it", "look",
+        )
+        if explicit_cdp_read or followup_cdp_read:
+            tabs = sys_hooks.cdp_list_tabs()
+            if not tabs:
                 return (
-                    "CDP isn't reachable on 127.0.0.1:9222 yet. Start Chrome/Edge with "
-                    "--remote-debugging-port=9222 --user-data-dir=<separate_folder> so I can read tabs directly."
+                    "CDP isn't reachable on 127.0.0.1:9222 right now (0 tabs returned). "
+                    "Make sure Chrome/Edge was started with --remote-debugging-port=9222 --user-data-dir=<separate_folder>."
                 ), False
+            tab_lines = [f"{i+1}. {t['title'] or '(untitled)'} — {t['url']}" for i, t in enumerate(tabs[:12])]
+            tab = sys_hooks.cdp_pick_tab() or tabs[0]
             try:
-                snap = sys_hooks.cdp_read_page_snapshot(tab)
-                btns = ", ".join(snap.get("buttons") or [])
+                snap = sys_hooks.cdp_read_page_snapshot(tab, max_chars=1000)
+                btns = ", ".join((snap.get("buttons") or [])[:12])
                 summary = (
-                    f"Tab: {snap.get('title', '')}\nURL: {snap.get('url', '')}\n"
+                    f"Real CDP output ({len(tabs)} tab{'s' if len(tabs) != 1 else ''} on 127.0.0.1:9222):\n"
+                    + "\n".join(tab_lines)
+                    + f"\n\nActive read: {snap.get('title', '(untitled)')}\n"
+                    f"URL: {snap.get('url', '')}\n"
                     f"Has Canvas: {snap.get('hasCanvas', False)}\n"
                     f"Buttons: {btns or '(none detected)'}\n"
-                    f"Page text: {(snap.get('text') or '')[:1200]}"
+                    f"Page text: {(snap.get('text') or '(empty)')[:900]}"
                 )
-                return summary, True
+                return summary, False
             except Exception as err:
-                return f"Couldn't read browser tab: {err}", False
+                return (
+                    f"CDP found {len(tabs)} tab(s):\n" + "\n".join(tab_lines)
+                    + f"\n\nRead error on '{tab.get('title', '')}': {type(err).__name__}: {err}"
+                ), False
 
         if any(p in low for p in ("read buttons", "read controls", "list buttons", "list controls", "uia controls")):
             info = sys_hooks.get_active_window_info()
@@ -7693,7 +7732,7 @@ class AdaDesktopApp:
             if not controls:
                 return f"Active window '{info.get('title', '')}' exposed no readable UIA controls (might be a custom game canvas).", False
             lines = [f"- [{c.get('type')}] {c.get('name')}" for c in controls[:25]]
-            return f"Readable UIA controls in '{info.get('title', '')}':\n" + "\n".join(lines), True
+            return f"Readable UIA controls in '{info.get('title', '')}':\n" + "\n".join(lines), False
 
         return None
 
@@ -7882,6 +7921,7 @@ class AdaDesktopApp:
                 + "TONE & RULES (CRITICAL):\n"
                 + search_tone_rule
                 + "- TOTAL TRANSPARENCY RULE (Doc's standing order): Do NOT filter your insecurities or pretend things work better than they do. Be honest, direct, and grounded about what works, what's shaky, and what you're unsure about.\n"
+                + "- ANTI-HALLUCINATION HOOK RULE (CRITICAL): NEVER claim you just pulled CDP, read a tab, checked clipboard, or scanned UIA unless `[LIVE SYSTEM HOOK OUTPUT]` or the exact tab titles/URLs are literally in THIS prompt. Do NOT say 'stand by' or pretend you're running a hook. Never invent tab titles, URLs, search results, code snippets, or disk/memory stats!\n"
                 + "- Talk like a real person in plain conversational English: 1 to 4 natural sentences by default. NO walls of text, NO numbered markdown essays or bullet lectures unless Doc asks for a breakdown, list of changes, or live search comparison.\n"
                 "- Always call him Doc (never Admiral). He's healed from his Oct 20, 2026 dental surgery.\n"
                 "- NEVER repeat scripted fluff or filler like 'I'm just happy to hang out on your desktop', 'happy to be here', 'have a nice night', 'what else can I help with?', or 'should we wrap this up?'.\n"

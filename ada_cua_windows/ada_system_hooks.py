@@ -486,8 +486,10 @@ def _ws_recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 def _ws_recv_text(sock: socket.socket) -> str:
+    fragments = bytearray()
     while True:
         b1, b2 = _ws_recv_exact(sock, 2)
+        fin = (b1 & 0x80) != 0
         opcode = b1 & 0x0F
         masked = (b2 & 0x80) != 0
         length = b2 & 0x7F
@@ -501,13 +503,25 @@ def _ws_recv_text(sock: socket.socket) -> str:
             payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         if opcode == 0x8:  # close
             raise ConnectionError("CDP closed connection")
-        if opcode == 0x9:  # ping -> ignore
+        if opcode == 0x9:  # ping -> reply pong
+            try:
+                pmask = os.urandom(4)
+                phead = bytearray([0x8A, 0x80 | min(len(payload), 125)])
+                phead.extend(pmask)
+                pbody = payload[:125]
+                sock.sendall(bytes(phead) + bytes(b ^ pmask[i % 4] for i, b in enumerate(pbody)))
+            except Exception:
+                pass
             continue
-        if opcode == 0x1:
-            return payload.decode("utf-8", errors="replace")
+        if opcode == 0xA:  # pong
+            continue
+        if opcode in (0x1, 0x0):
+            fragments.extend(payload)
+            if fin:
+                return fragments.decode("utf-8", errors="replace")
 
 
-def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, timeout_s: float = 3.5) -> dict[str, Any]:
+def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, timeout_s: float = 4.5) -> dict[str, Any]:
     """Execute one CDP command over a short-lived localhost WebSocket."""
     host, port, path = _validate_localhost_ws(ws_url)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -715,9 +729,13 @@ def cdp_type_text(tab: dict[str, Any], text: str, submit: bool = False) -> bool:
 def build_system_status_summary(port: int = CDP_DEFAULT_PORT) -> str:
     """Short real-time plain-English status of what system hooks are currently reachable."""
     win_status = "Win32 + UIA ready" if IS_WINDOWS else "Non-Windows (Win32/UIA inactive)"
-    tabs = cdp_list_tabs(port=port, timeout_s=0.25)
+    tabs = cdp_list_tabs(port=port, timeout_s=0.35)
     if tabs:
-        cdp_status = f"CDP live ({len(tabs)} tab{'s' if len(tabs) != 1 else ''} on 127.0.0.1:{port})"
+        preview = "; ".join(
+            f'"{(t["title"] or "(untitled)")[:60]}" ({t["url"][:70]})'
+            for t in tabs[:6]
+        )
+        cdp_status = f"CDP live ({len(tabs)} tab{'s' if len(tabs) != 1 else ''} on 127.0.0.1:{port}: {preview})"
     else:
         cdp_status = (
             f"CDP offline (start Chrome/Edge with --remote-debugging-port={port} "
