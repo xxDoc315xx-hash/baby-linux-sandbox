@@ -3611,6 +3611,7 @@ _COMMON_TYPO_MAP: dict[str, str] = {
     "msg": "msg",
     "gmae": "game",
     "gaem": "game",
+    "pokerouge": "PokéRogue",
     "plae": "play",
     "chekc": "check",
     "chcek": "check",
@@ -3808,6 +3809,7 @@ class AdaDesktopApp:
         self.cua_stop_event = threading.Event()
         self._cdp_play_running = False
         self._cdp_play_stop_event = threading.Event()
+        self._cdp_last_status = "Idle (not running)"
         self._proofread_undo: dict[int, str] = {}
         self._proofread_busy = False
         self._proofread_pending: dict | None = None
@@ -7645,17 +7647,25 @@ class AdaDesktopApp:
             last_ada_low = ""
         prev_was_cdp = any(k in last_ada_low for k in ("cdp", "tabs", "tab", "debug port", "browser hook", "active tabs", "real cdp"))
 
-        # Stop pure-CDP play mode directly from chat
-        if self._cdp_play_running and low in (
-            "stop", "stop playing", "stop game", "stop pokerogue", "stop pokérogue",
+        # Real status check for whether pure-CDP play is actually running (never let Gemini fake this!)
+        if re.search(r"\b(are you playing|are u playing|is it running|is cdp running|is something happening|what is happening|what's happening)\b", low):
+            if self._cdp_play_running:
+                return f"[REAL HOOK OUTPUT — CDP]\nYes — pure-CDP play IS running.\nLast step: {self._cdp_last_status}", False
+            return f"[REAL HOOK OUTPUT — CDP]\nNo — pure-CDP play is NOT running right now.\nLast status: {self._cdp_last_status}", False
+
+        # Stop pure-CDP play mode directly from chat (even if already stopped — tell the truth!)
+        if low in (
+            "stop", "stop playing", "stop game", "stop pokerogue", "stop pokérogue", "stop pokerouge",
             "stop pokemon", "stop cdp", "stop cdp play", "quit game", "halt",
         ):
-            self._cdp_play_stop_event.set()
-            return "[REAL HOOK OUTPUT — CDP]\nStopping background CDP play right now!", False
+            if self._cdp_play_running:
+                self._cdp_play_stop_event.set()
+                return "[REAL HOOK OUTPUT — CDP]\nStopping background CDP play right now!", False
+            return f"[REAL HOOK OUTPUT — CDP]\nNothing was running right now (last status: {self._cdp_last_status}).", False
 
-        # Start pure-CDP background play directly from chat (no Start CUA button, no mouse hijack!)
+        # Start pure-CDP background play directly from chat (typo-tolerant for 'pokerouge'!)
         m_play = re.match(
-            r"^(?:play|start playing|run|take over)\s+(pok[eé]rogue|pok[eé]mon|chess|the game|browser game|this tab|cdp game)(?:\s+(.*))?$",
+            r"^(?:play|start playing|run|take over)\s+(pok[eé]ro(?:gue|uge)|pok[eé]mon|chess|the game|browser game|this tab|cdp game)(?:\s+(.*))?$",
             clean,
             flags=re.IGNORECASE,
         )
@@ -8590,9 +8600,15 @@ class AdaDesktopApp:
         consecutive_errors = 0
         try:
             if not self.client:
+                self._cdp_last_status = "Stopped: Gemini API key not set"
                 self.ui_queue.put(("sys", "Pure-CDP play needs your Gemini API key set first (click 'API Key')."))
                 return
-            hint = GAME_PROFILES.get(profile, GAME_PROFILES["generic"])
+            hint = PROFILE_HINTS.get(profile, PROFILE_HINTS["generic"])
+            try:
+                sys_hooks.cdp_focus_canvas(tab)
+            except Exception:
+                pass
+            self._cdp_last_status = f"Starting on '{tab.get('title', '')[:40]}'"
             self.ui_queue.put(("status", f"Pure-CDP Play active on '{tab.get('title', '')[:30]}' (F12 or 'stop playing')"))
 
             while not self._cdp_play_stop_event.is_set():
@@ -8763,8 +8779,10 @@ class AdaDesktopApp:
                 else:
                     prev_stall_jpg = None
                     prev_stall_summary = ""
-                if ada_say:
-                    self.ui_queue.put(("chat", ("Ada", f"[CDP · {summary_str} · {change_pct:.1f}%] {ada_say}", [])))
+                self._cdp_last_status = f"Step {step_num}: {'OK' if executed else 'FAIL'} {summary_str} ({change_pct:.1f}% chg)"
+                if ada_say or step_num == 1 or step_num % 3 == 0 or not executed:
+                    note = ada_say or ("Sent input via CDP." if executed else "Input failed.")
+                    self.ui_queue.put(("chat", ("Ada", f"[CDP Step {step_num} · {summary_str} · {change_pct:.1f}%] {note}", [])))
                 cua_hist.append({
                     "action": action,
                     "summary": f"{'OK' if executed else 'FAIL'} {summary_str} ({change_pct:.1f}% chg, r={reward if reward is not None else 0:+.2f})",
@@ -8777,6 +8795,8 @@ class AdaDesktopApp:
                         break
                     time.sleep(0.1)
         except Exception as fatal_err:
+            self._cdp_last_status = f"Crashed: {type(fatal_err).__name__}: {fatal_err}"
+            self.ui_queue.put(("chat", ("Ada", f"[REAL HOOK ERROR — CDP] Stopped because of an error: {type(fatal_err).__name__}: {fatal_err}", [])))
             self.ui_queue.put(("sys", f"Pure-CDP stopped: {fatal_err}"))
         finally:
             self._cdp_play_running = False

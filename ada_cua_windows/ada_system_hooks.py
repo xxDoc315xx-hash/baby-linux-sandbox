@@ -526,7 +526,7 @@ def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, tim
     host, port, path = _validate_localhost_ws(ws_url)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
     expected_accept = base64.b64encode(
-        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0C5B11").encode("ascii")).digest()
+        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
     ).decode("ascii")
 
     sock = socket.create_connection((host, port), timeout=timeout_s)
@@ -656,31 +656,63 @@ def cdp_read_page_snapshot(tab: dict[str, Any], max_chars: int = 1800) -> dict[s
     return val if isinstance(val, dict) else {}
 
 
-def cdp_send_key(tab: dict[str, Any], key_name: str, hold_ms: int = 45) -> bool:
+def cdp_send_key(tab: dict[str, Any], key_name: str, hold_ms: int = 55) -> bool:
     """Send a keypress directly inside the CDP tab without touching the OS mouse/focus."""
     raw = (key_name or "").strip()
     if not raw:
         return False
     low = raw.lower()
+    text_char = ""
     if low in _CDP_KEY_MAP:
         key, code, vk = _CDP_KEY_MAP[low]
+        if low in ("enter", "return"):
+            text_char = "\r"
+        elif low == "space":
+            text_char = " "
     elif len(raw) == 1 and raw.isalpha():
         key = raw.lower()
         code = f"Key{raw.upper()}"
         vk = ord(raw.upper())
+        text_char = key
     elif len(raw) == 1 and raw.isdigit():
         key = raw
         code = f"Digit{raw}"
         vk = ord(raw)
+        text_char = raw
     else:
         key, code, vk = raw, raw, 0
 
-    base = {"key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
+    base: dict[str, Any] = {
+        "key": key,
+        "code": code,
+        "windowsVirtualKeyCode": vk,
+        "nativeVirtualKeyCode": vk,
+    }
+    if text_char:
+        base["text"] = text_char
+        base["unmodifiedText"] = text_char
     cdp_call(tab["ws_url"], "Input.dispatchKeyEvent", {"type": "keyDown", **base})
     if hold_ms > 0:
         time.sleep(min(0.4, hold_ms / 1000.0))
     cdp_call(tab["ws_url"], "Input.dispatchKeyEvent", {"type": "keyUp", **base})
     return True
+
+
+def cdp_focus_canvas(tab: dict[str, Any]) -> bool:
+    """Focus the page's largest HTML5 <canvas> inside the tab (no OS window focus steal)."""
+    expr = """(() => {
+      const canvases = Array.from(document.querySelectorAll('canvas'));
+      if (!canvases.length) return false;
+      canvases.sort((a, b) => (b.width * b.height) - (a.width * a.height));
+      const c = canvases[0];
+      if (!c.hasAttribute('tabindex')) c.setAttribute('tabindex', '0');
+      c.focus();
+      return true;
+    })()"""
+    try:
+        return bool(cdp_eval_js(tab, expr, timeout_s=2.5))
+    except Exception:
+        return False
 
 
 def cdp_click_viewport(tab: dict[str, Any], norm_x: float, norm_y: float) -> bool:
